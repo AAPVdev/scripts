@@ -5,6 +5,7 @@ local cloneref = type(cloneref) == "function" and cloneref or function(obj) retu
 
 local Players    = cloneref(game:GetService("Players"))
 local RunService = cloneref(game:GetService("RunService"))
+local Workspace  = cloneref(game:GetService("Workspace"))
 
 local table_clear = table.clear
 local task_defer  = task.defer
@@ -84,37 +85,71 @@ local function disconnectList(list)
 	table_clear(list)
 end
 
+local function isValidPlayer(player)
+	return typeof(player) == "Instance" and player:IsA("Player") and player.Parent ~= nil
+end
+
+local function isValidActorModel(model)
+	return typeof(model) == "Instance"
+		and model:IsA("Model")
+		and model.Parent ~= nil
+		and model:IsDescendantOf(Workspace)
+end
+
+local function unregisterStaleModel(model, player)
+	if not model then return end
+	if registeredOwners[model] == player then
+		registeredOwners[model] = nil
+	end
+	if ownerCache[model] == player then
+		ownerCache[model] = nil
+	end
+	if player and playerModels[player] == model then
+		playerModels[player] = nil
+	end
+	if extender._destroyed then return end
+	if player == getLocalPlayer() then
+		if extender:GetLocalCharacter() == model then
+			extender:SetLocalCharacter(nil)
+		end
+	elseif isValidPlayer(player) then
+		extender:UnregisterPlayerCharacter(player, model)
+	end
+end
+
 local function customGetPlayer(model)
-	if not model then return nil end
+	if not isValidActorModel(model) then return nil end
 	local cached = ownerCache[model]
-	if cached and cached.Parent ~= nil then
+	if isValidPlayer(cached) and playerModels[cached] == model then
 		return cached
 	end
+	ownerCache[model] = nil
 	local actors = ReplicatorService.Actors
 	if type(actors) ~= "table" then return nil end
 	for _, actor in pairs(actors) do
 		if actor.Character == model then
 			local owner = actor.Owner
-			if owner then
+			if isValidPlayer(owner) then
 				ownerCache[model] = owner
+				return owner
 			end
-			return owner
+			return nil
 		end
 	end
 	return nil
 end
 
 local function applyModelOwner(model, player)
-	if not model or not player or extender._destroyed then return end
+	if not isValidActorModel(model) or not isValidPlayer(player) or extender._destroyed then return end
+
+	local prevOwner = registeredOwners[model]
+	if prevOwner and prevOwner ~= player then
+		unregisterStaleModel(model, prevOwner)
+	end
 
 	local prevModel = playerModels[player]
 	if prevModel and prevModel ~= model then
-		if ownerCache[prevModel] == player then
-			ownerCache[prevModel] = nil
-		end
-		if registeredOwners[prevModel] == player then
-			registeredOwners[prevModel] = nil
-		end
+		unregisterStaleModel(prevModel, player)
 	end
 
 	playerModels[player] = model
@@ -134,23 +169,42 @@ local function applyModelOwner(model, player)
 end
 
 local function reconcileActors()
+	if extender._destroyed then return end
 	local actors = ReplicatorService.Actors
-	if type(actors) ~= "table" then return end
-	for _, actor in pairs(actors) do
-		local model = actor.Character
-		local owner = actor.Owner
-		if model and owner and model.Parent ~= nil then
-			if registeredOwners[model] ~= owner then
-				applyModelOwner(model, owner)
-			else
-				ownerCache[model] = owner
+	local activeModels = {}
+	if type(actors) == "table" then
+		for _, actor in pairs(actors) do
+			local model = actor.Character
+			local owner = actor.Owner
+			if isValidActorModel(model) and isValidPlayer(owner) then
+				activeModels[model] = owner
+				if registeredOwners[model] ~= owner then
+					applyModelOwner(model, owner)
+				else
+					ownerCache[model] = owner
+					playerModels[owner] = model
+				end
 			end
+		end
+	end
+
+	local stale = nil
+	for model, owner in pairs(registeredOwners) do
+		if activeModels[model] ~= owner or not isValidActorModel(model) or not isValidPlayer(owner) then
+			if not stale then stale = {} end
+			stale[#stale + 1] = { model, owner }
+		end
+	end
+	if stale then
+		for i = 1, #stale do
+			local pair = stale[i]
+			unregisterStaleModel(pair[1], pair[2])
 		end
 	end
 end
 
 local function handleModelAdded(model)
-	if not model or not model:IsA("Model") or extender._destroyed then return end
+	if not isValidActorModel(model) or extender._destroyed then return end
 
 	local player = customGetPlayer(model)
 	if player then
@@ -159,13 +213,13 @@ local function handleModelAdded(model)
 	end
 
 	task_defer(function()
-		if not model.Parent or extender._destroyed or registeredOwners[model] then return end
+		if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
 		local retryPlayer = customGetPlayer(model)
 		if retryPlayer then
 			applyModelOwner(model, retryPlayer)
 		elseif task_delay then
 			task_delay(ACTOR_RETRY_DELAY, function()
-				if not model.Parent or extender._destroyed or registeredOwners[model] then return end
+				if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
 				local delayedPlayer = customGetPlayer(model)
 				if delayedPlayer then
 					applyModelOwner(model, delayedPlayer)
@@ -177,7 +231,18 @@ end
 
 local function handleModelRemoved(child)
 	if not child or not child:IsA("Model") then return end
-	local player = registeredOwners[child] or ownerCache[child] or customGetPlayer(child)
+	local player = registeredOwners[child] or ownerCache[child]
+	if not player then
+		local actors = ReplicatorService.Actors
+		if type(actors) == "table" then
+			for _, actor in pairs(actors) do
+				if actor.Character == child and isValidPlayer(actor.Owner) then
+					player = actor.Owner
+					break
+				end
+			end
+		end
+	end
 	registeredOwners[child] = nil
 	ownerCache[child]       = nil
 	if player and playerModels[player] == child then
@@ -189,7 +254,7 @@ local function handleModelRemoved(child)
 		if extender:GetLocalCharacter() == child then
 			extender:SetLocalCharacter(nil)
 		end
-	elseif player then
+	elseif isValidPlayer(player) then
 		extender:UnregisterPlayerCharacter(player, child)
 	end
 end
@@ -207,6 +272,7 @@ local function bindActiveWorld(world)
 	disconnectList(worldConns)
 	boundWorld = world
 	if not world then
+		reconcileActors()
 		extender:SetLocalCharacter(nil)
 		return
 	end
@@ -243,6 +309,8 @@ local function cleanup()
 	end
 	disconnectList(worldConns)
 	table_clear(registeredOwners)
+	table_clear(ownerCache)
+	table_clear(playerModels)
 	boundWorld = nil
 end
 
