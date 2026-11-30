@@ -975,9 +975,11 @@ end
 if hasCheckcaller and not limbData._hooksV2Installed then
 	local originalIndex, originalNewIndex
 
-	local function rawIndexHook(self, key)
+	local function rawIndexHook(...)
+		local self = select(1, ...)
 		local data = limbBlocked[self]
 		if data and not data._internalWrite and not checkcaller() then
+			local key = select(2, ...)
 			local tag = spoofReadKeys[key]
 			if not tag then
 				local clean = normalizeSpoofKey(key)
@@ -998,21 +1000,24 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 				end
 			end
 		end
-		return originalIndex(self, key)
+		return originalIndex(...)
 	end
 
-	local function rawNewIndexHook(self, key, value)
+	local function rawNewIndexHook(...)
+		local self = select(1, ...)
 		local data = limbBlocked[self]
 		if data and not data._internalWrite and not checkcaller() then
+			local key = select(2, ...)
 			local clean = spoofWriteKeys[key] and key or normalizeSpoofKey(key)
 			if spoofWriteKeys[clean] then
 				local writeSpoof = limbData._writeSpoof
+				local value = select(3, ...)
 				if writeSpoof and writeSpoof(self, data, clean, value) then
 					return
 				end
 			end
 		end
-		return originalNewIndex(self, key, value)
+		return originalNewIndex(...)
 	end
 
 	local idxClosure     = rawIndexHook
