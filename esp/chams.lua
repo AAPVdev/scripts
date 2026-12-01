@@ -3,13 +3,6 @@ local cloneref = type(cloneref) == "function" and cloneref or function(obj) retu
 local CoreGui   = cloneref(game:GetService("CoreGui"))
 local Workspace = cloneref(game:GetService("Workspace"))
 
-local table_clear = table.clear
-local table_clone = table.clone
-local task_spawn  = task.spawn
-local task_wait   = task.wait
-local os_clock    = os.clock
-local math_huge   = math.huge
-
 local MAX_ACTIVE_HIGHLIGHTS = 31
 local MAX_POOL_SIZE         = 32
 local BUDGET_POLL_INTERVAL  = 0.25
@@ -202,7 +195,7 @@ local function releaseHighlight(highlight)
 		highlightPool[#highlightPool + 1] = highlight
 	else
 		highlightShadow[highlight] = nil
-		pcall(highlight.Destroy, highlight)
+		highlight:Destroy()
 	end
 end
 
@@ -250,8 +243,8 @@ local function resolveModelRootPos(model, data)
 		end
 	end
 	data.cachedRoot = nil
-	local ok, cf = pcall(model.GetPivot, model)
-	return ok and cf and cf.Position or nil
+	local cf = model:GetPivot()
+	return cf and cf.Position or nil
 end
 
 local function syncCharacterHighlightInstance(character, data)
@@ -273,7 +266,7 @@ local function syncCharacterHighlightInstance(character, data)
 			if activeHighlightCount > 0 then
 				activeHighlightCount = activeHighlightCount - 1
 			end
-			pcall(hl.Destroy, hl)
+			hl:Destroy()
 			data.highlight = nil
 		end
 		if activeHighlightCount >= MAX_ACTIVE_HIGHLIGHTS then
@@ -305,9 +298,9 @@ local function ensureBudgetTicker()
 	if budgetTickerToken then return end
 	local token = {}
 	budgetTickerToken = token
-	task_spawn(function()
+	task.spawn(function()
 		while budgetTickerToken == token and totalWantedCount > MAX_ACTIVE_HIGHLIGHTS do
-			task_wait(BUDGET_POLL_INTERVAL)
+			task.wait(BUDGET_POLL_INTERVAL)
 			if budgetTickerToken ~= token or totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
 				break
 			end
@@ -335,7 +328,7 @@ function Chams.stepBudget(originPos, force)
 		return
 	end
 
-	local now = os_clock()
+	local now = os.clock()
 	if not force and (now - lastBudgetStepClock) < BUDGET_MIN_STEP_DT then
 		return
 	end
@@ -364,7 +357,7 @@ function Chams.stepBudget(originPos, force)
 				local dz = pos.Z - oz
 				dSq = dx * dx + dy * dy + dz * dz
 			else
-				dSq = math_huge
+				dSq = math.huge
 			end
 
 			if topCount < MAX_ACTIVE_HIGHLIGHTS then
@@ -532,7 +525,7 @@ function Chams.addHighlight(character, sourceKey, properties, priority, skipWatc
 		end
 	else
 		data.sources[sourceKey] = {
-			props      = type(properties) == "table" and table_clone(properties) or {},
+			props      = type(properties) == "table" and table.clone(properties) or {},
 			priority   = priority or 0,
 			order      = nextOrder(),
 			suppressed = false,
@@ -589,7 +582,7 @@ function Chams.removeAllHighlights(character)
 		releaseHighlight(data.highlight)
 		data.highlight = nil
 	end
-	table_clear(data.sources)
+	table.clear(data.sources)
 	disconnectList(data.connections)
 	activeHighlights[character] = nil
 
@@ -707,10 +700,10 @@ function Chams.clearAllHighlights()
 			releaseHighlight(data.highlight)
 			data.highlight = nil
 		end
-		table_clear(data.sources)
+		table.clear(data.sources)
 		disconnectList(data.connections)
 	end
-	table_clear(activeHighlights)
+	table.clear(activeHighlights)
 	totalWantedCount     = 0
 	activeHighlightCount = 0
 end
@@ -722,7 +715,7 @@ function Chams.Destroy()
 		highlightPool[i] = nil
 		if highlight then
 			highlightShadow[highlight] = nil
-			pcall(highlight.Destroy, highlight)
+			highlight:Destroy()
 		end
 	end
 end
