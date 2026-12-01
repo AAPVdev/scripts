@@ -14,7 +14,12 @@ local string_split = string.split
 local string_gsub  = string.gsub
 local string_match = string.match
 local math_max     = math.max
+local math_min     = math.min
 local os_clock     = os.clock
+
+local MAX_PENDING_NPC_WATCHES = 128
+local LIMB_REFRESH_SYNC_CAP   = 24
+local DESC_SCAN_SLICE         = 250
 
 local cachedLocalPlayer = Players.LocalPlayer
 local function getLocalPlayer()
@@ -36,6 +41,10 @@ local ROOT_PART_NAMES = {
 
 local function isLiveInstance(inst)
 	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
+end
+
+local function isParented(inst)
+	return inst ~= nil and inst.Parent ~= nil
 end
 
 local function resolveCharacterRoot(model)
@@ -97,7 +106,7 @@ end
 
 function ConnectionManager:DisconnectAll()
 	local conns = self._conns
-	for _, conn in pairs(conns) do
+	for _, conn in conns do
 		if conn.Connected then conn:Disconnect() end
 	end
 	table_clear(conns)
@@ -216,7 +225,7 @@ end
 local function mergeSettings(user)
 	local s = table_clone(DEFAULTS)
 	if type(user) == "table" then
-		for k, v in pairs(user) do
+		for k, v in user do
 			if k == "NPC_DIRECTORIES" then
 				s[k] = sanitizeDirectoryList(v)
 			elseif FILTER_TABLE_KEYS[k] and type(v) == "table" then
@@ -539,11 +548,12 @@ end
 local LimbObserver = {}
 LimbObserver.__index = LimbObserver
 
-function LimbObserver.new(manager, model, playerObject)
+function LimbObserver.new(manager, model, playerObject, cachedHumanoid)
 	local self = setmetatable({
 		_manager        = manager,
 		_model          = model,
 		_player         = playerObject,
+		_cachedHumanoid = cachedHumanoid,
 		_ready          = false,
 		_died           = false,
 		_resolving      = false,
@@ -591,7 +601,7 @@ end
 
 function LimbObserver:_resolveStep(container, pathData, depth)
 	if self._destroyed or self._ready or self._died or self._ffCount > 0 then return end
-	if not isLiveInstance(container) then return end
+	if not isParented(container) then return end
 
 	local segs     = pathData.segs
 	local stepKeys = pathData.stepKeys
@@ -644,11 +654,11 @@ end
 function LimbObserver:_bindLifecycle()
 	if self._destroyed then return end
 	local model = self._model
-	if not isLiveInstance(model) then return end
+	if not isParented(model) then return end
 
 	self._lifeConn = model.AncestryChanged:Connect(function()
 		if self._destroyed then return end
-		if not isLiveInstance(model) then
+		if not isParented(model) or not model:IsDescendantOf(game) then
 			self:_notifyLost(false)
 		end
 	end)
@@ -681,7 +691,7 @@ end
 function LimbObserver:_start()
 	if self._destroyed or self._ready or self._died then return end
 	local model = self._model
-	if not isLiveInstance(model) then
+	if not isParented(model) then
 		self:_notifyLost(false)
 		return
 	end
@@ -701,11 +711,13 @@ function LimbObserver:_start()
 	self._resolving = false
 
 	if settings.FORCEFIELD_CHECK then
-		local children = model:GetChildren()
 		local count = 0
-		for i = 1, #children do
-			if children[i]:IsA("ForceField") then
-				count = count + 1
+		if model:FindFirstChildWhichIsA("ForceField") then
+			local children = model:GetChildren()
+			for i = 1, #children do
+				if children[i]:IsA("ForceField") then
+					count = count + 1
+				end
 			end
 		end
 		self._ffCount = count
@@ -734,7 +746,9 @@ function LimbObserver:_monitorDeathEarly()
 	if self._destroyed or self._deathMonitored then return end
 	self._deathMonitored = true
 
-	local humanoid = self._model:FindFirstChildOfClass("Humanoid")
+	local cached   = self._cachedHumanoid
+	local humanoid = (cached and cached.Parent == self._model) and cached or self._model:FindFirstChildOfClass("Humanoid")
+	self._cachedHumanoid = nil
 	if humanoid then
 		self:_connectDeathSignal(humanoid)
 	else
@@ -822,7 +836,7 @@ function LimbObserver:_onLimbFound(limb)
 
 	self._conns:Connect(limb.AncestryChanged, function()
 		if self._destroyed then return end
-		if limb.Parent == nil or not limb:IsDescendantOf(self._model) or not isLiveInstance(self._model) then
+		if limb.Parent == nil or not isParented(self._model) or not limb:IsDescendantOf(self._model) then
 			self:_limbRemoved()
 		end
 	end, "LimbStream")
@@ -844,7 +858,7 @@ function LimbObserver:_limbRemoved()
 	self._manager:_onLimbLost(self._player, self._model, oldLimb, false)
 
 	if not self._destroyed and not self._died and not self._ready and self._ffCount <= 0 then
-		if isLiveInstance(self._model) and self._pathData then
+		if isParented(self._model) and self._pathData then
 			self._resolving = true
 			self:_resolveStep(self._model, self._pathData, 1)
 		end
@@ -1132,11 +1146,12 @@ end
 local NPCData = {}
 NPCData.__index = NPCData
 
-function NPCData.new(manager, model, dir)
+function NPCData.new(manager, model, dir, cachedHumanoid)
 	local self = setmetatable({
 		_manager      = manager,
 		model         = model,
 		_dir          = dir,
+		_humanoid     = cachedHumanoid,
 		_destroyed    = false,
 		_observer     = nil,
 		_limbObserver = nil,
@@ -1234,9 +1249,11 @@ function NPCData:_updateTrackedState()
 end
 
 function NPCData:_setupLimbTracking()
-	if self._destroyed or not isLiveInstance(self.model) then return end
+	if self._destroyed or not isParented(self.model) then return end
 	self:_teardownLimbTracking()
-	self._limbObserver = LimbObserver.new(self._manager, self.model, nil)
+	local cachedHum = self._humanoid
+	self._humanoid  = nil
+	self._limbObserver = LimbObserver.new(self._manager, self.model, nil, cachedHum)
 end
 
 function NPCData:_teardownLimbTracking()
@@ -1250,7 +1267,7 @@ end
 function NPCData:IsStructurallyValid()
 	local manager = self._manager
 	local model   = self.model
-	if not isLiveInstance(model) or not model:IsA("Model") then return false end
+	if not isParented(model) or not model:IsA("Model") then return false end
 	if model == manager:GetLocalCharacter() then return false end
 	if not model:FindFirstChildOfClass("Humanoid") then return false end
 	if manager:GetPlayerFromCharacter(model) then return false end
@@ -1387,7 +1404,9 @@ function Manager.new(userSettings)
 		_pendingWatchConns     = {},
 		_pendingWatchDeadlines = {},
 		_pendingWatchDirs      = {},
+		_pendingWatchCount     = 0,
 		_pendingSweepActive    = false,
+		_limbRefreshToken      = nil,
 
 		_connections    = nil,
 		_npcConnections = nil,
@@ -1514,7 +1533,7 @@ function Manager:_bindLocalTeamSignal()
 		if not self._running or self._destroyed then return end
 		local mode = self._settings.TEAM_MODE
 		if mode == "none" or mode == "whitelist" or mode == "blacklist" then return end
-		for _, pd in pairs(self._playerTable) do
+		for _, pd in self._playerTable do
 			if not self._running or self._destroyed then break end
 			pd:EvaluateFilter()
 		end
@@ -1574,19 +1593,19 @@ function Manager:GetReferenceCharacter()
 	if isLiveInstance(self._sampleChar) then
 		return self._sampleChar
 	end
-	for _, char in pairs(self._customPlayerChars) do
+	for _, char in self._customPlayerChars do
 		if isLiveInstance(char) then
 			self._sampleChar = char
 			return char
 		end
 	end
-	for _, pd in pairs(self._playerTable) do
+	for _, pd in self._playerTable do
 		if isLiveInstance(pd._character) then
 			self._sampleChar = pd._character
 			return pd._character
 		end
 	end
-	for model in pairs(self._npcSet) do
+	for model in self._npcSet do
 		if isLiveInstance(model) then
 			self._sampleChar = model
 			return model
@@ -1619,36 +1638,66 @@ function Manager:_onTargetRevived(player, model)
 	self:_fireCallback("ON_TARGET_REVIVED", cb, player, model)
 end
 
-function Manager:_checkNPCStructural(model)
-	if not model or not model:IsA("Model") then return false, false end
-	if model == self:GetLocalCharacter() then return false, false end
-	if self:GetPlayerFromCharacter(model) then return false, false end
-	if not model:FindFirstChildOfClass("Humanoid") then return false, true end
-	return true, false
+function Manager:_isIgnoredNPCAncestry(model, rootDir)
+	local localChar = self._customLocalChar or (getLocalPlayer() and getLocalPlayer().Character)
+	if model == localChar then return true end
+	local cam     = Workspace.CurrentCamera
+	local terrain = Workspace.Terrain
+	local parent  = model.Parent
+	while parent and parent ~= rootDir and parent ~= Workspace and parent ~= game do
+		if parent == cam or parent == terrain or parent == localChar then
+			return true
+		end
+		if self._npcSet[parent] or self._customCharToPlayer[parent] then
+			return true
+		end
+		if parent:IsA("Tool") or parent:IsA("Accoutrement") or parent:IsA("BasePart") then
+			return true
+		end
+		parent = parent.Parent
+	end
+	return false
 end
 
-function Manager:_registerNPC(model, dir)
-	if self._destroyed or not model then return end
-	if not isLiveInstance(model) then return end
-	if self._npcSet[model] or self._pendingWatchConns[model] then return end
+function Manager:_checkNPCStructural(model, allowMissingWatch)
+	if not model or not model:IsA("Model") then return false, false, nil end
+	if model == self:GetLocalCharacter() then return false, false, nil end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		if not allowMissingWatch then return false, false, nil end
+		if self:GetPlayerFromCharacter(model) then return false, false, nil end
+		return false, true, nil
+	end
+	if self:GetPlayerFromCharacter(model) then return false, false, nil end
+	return true, false, hum
+end
 
-	local valid, missingHumanoid = self:_checkNPCStructural(model)
+function Manager:_registerNPC(model, dir, isInitialScan)
+	if self._destroyed or not model then return end
+	if not isParented(model) then return end
+	if self._npcSet[model] or self._pendingWatchConns[model] then return end
+	if not isInitialScan and not isLiveInstance(model) then return end
+
+	local allowWatch = not isInitialScan
+	local valid, missingHumanoid, hum = self:_checkNPCStructural(model, allowWatch)
 	if not valid then
-		if missingHumanoid then
+		if allowWatch and missingHumanoid then
 			self:_watchForHumanoid(model, dir)
 		end
 		return
 	end
 
-	self:_finishRegisterNPC(model, dir)
+	self:_finishRegisterNPC(model, dir, hum)
 end
 
-function Manager:_finishRegisterNPC(model, dir)
-	if self._destroyed or not isLiveInstance(model) then return end
+function Manager:_finishRegisterNPC(model, dir, cachedHumanoid)
+	if self._destroyed or not isParented(model) then return end
 	if self._npcSet[model] then return end
-	if model == self:GetLocalCharacter() or self:GetPlayerFromCharacter(model) then return end
+	if not cachedHumanoid then
+		if model == self:GetLocalCharacter() or self:GetPlayerFromCharacter(model) then return end
+	end
 
-	local data = NPCData.new(self, model, dir)
+	local data = NPCData.new(self, model, dir, cachedHumanoid)
 	if self._destroyed or not self._running or not self._npcConnsStarted then
 		data:Destroy()
 		return
@@ -1676,12 +1725,15 @@ function Manager:_ensurePendingSweep()
 			local deadlines = self._pendingWatchDeadlines
 			local dirs      = self._pendingWatchDirs
 
-			for model, exp in pairs(deadlines) do
-				if now >= exp or not isLiveInstance(model) then
+			for model, exp in deadlines do
+				if now >= exp or not isParented(model) then
 					local c = conns[model]
 					conns[model]     = nil
 					deadlines[model] = nil
 					dirs[model]      = nil
+					if self._pendingWatchCount > 0 then
+						self._pendingWatchCount = self._pendingWatchCount - 1
+					end
 					if c and c.Connected then
 						c:Disconnect()
 					end
@@ -1689,6 +1741,7 @@ function Manager:_ensurePendingSweep()
 			end
 
 			if next(deadlines) == nil then
+				self._pendingWatchCount = 0
 				break
 			end
 		end
@@ -1698,10 +1751,15 @@ end
 
 function Manager:_watchForHumanoid(model, dir)
 	if self._pendingWatchConns[model] then return end
+	if self._pendingWatchCount >= MAX_PENDING_NPC_WATCHES then return end
 	local timeout = self._settings.NPC_SPAWN_WAIT_TIMEOUT or 5
 	if timeout <= 0 then return end
+	if self._usingFallbackWorkspace and timeout > 2 then
+		timeout = 2
+	end
 
 	local gen = self._generation
+	self._pendingWatchCount            = self._pendingWatchCount + 1
 	self._pendingWatchDeadlines[model] = os_clock() + timeout
 	if dir then
 		self._pendingWatchDirs[model] = dir
@@ -1714,7 +1772,7 @@ function Manager:_watchForHumanoid(model, dir)
 		if self._running and self._npcConnsStarted and not self._destroyed
 			and self._generation == gen and isLiveInstance(model) then
 			if not savedDir or self._dirUidMap[savedDir] ~= nil then
-				self:_registerNPC(model, savedDir)
+				self:_registerNPC(model, savedDir, false)
 			end
 		end
 	end)
@@ -1726,6 +1784,9 @@ function Manager:_cancelPendingNPCWatch(model)
 	local conn = self._pendingWatchConns[model]
 	if conn then
 		self._pendingWatchConns[model] = nil
+		if self._pendingWatchCount > 0 then
+			self._pendingWatchCount = self._pendingWatchCount - 1
+		end
 		if conn.Connected then conn:Disconnect() end
 	end
 	self._pendingWatchDeadlines[model] = nil
@@ -1733,12 +1794,13 @@ function Manager:_cancelPendingNPCWatch(model)
 end
 
 function Manager:_clearAllPendingNPCWatches()
-	for _, conn in pairs(self._pendingWatchConns) do
+	for _, conn in self._pendingWatchConns do
 		if conn.Connected then conn:Disconnect() end
 	end
 	table_clear(self._pendingWatchConns)
 	table_clear(self._pendingWatchDeadlines)
 	table_clear(self._pendingWatchDirs)
+	self._pendingWatchCount  = 0
 	self._pendingSweepActive = false
 end
 
@@ -1855,13 +1917,15 @@ function Manager:_activateDirectory(dir, useDescendants)
 
 	if useDescendants then
 		self._npcConnections:Connect(dir.DescendantAdded, function(desc)
-			if not desc:IsA("Model") then return end
+			if not desc:IsA("Model") or self:_isIgnoredNPCAncestry(desc, dir) then return end
 			task_defer(function()
 				if self._running and self._npcConnsStarted
 					and not self._destroyed
 					and self._generation == gen
-					and self._dirUidMap[dir] == uid then
-					self:_registerNPC(desc, dir)
+					and self._dirUidMap[dir] == uid
+					and isParented(desc)
+					and not self:_isIgnoredNPCAncestry(desc, dir) then
+					self:_registerNPC(desc, dir, false)
 				end
 			end)
 		end, uid .. "_DescendantAdded")
@@ -1870,6 +1934,62 @@ function Manager:_activateDirectory(dir, useDescendants)
 			if not desc:IsA("Model") then return end
 			self:_unregisterNPC(desc)
 		end, uid .. "_DescendantRemoving")
+
+		task_spawn(function()
+			local stack   = { dir }
+			local top     = 1
+			local budget  = 0
+			local terrain = Workspace.Terrain
+
+			while top > 0 do
+				if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
+					return
+				end
+
+				local node = stack[top]
+				stack[top] = nil
+				top        = top - 1
+
+				if isParented(node) or node == Workspace then
+					local cam      = Workspace.CurrentCamera
+					local localCh  = self:GetLocalCharacter()
+					local children = node:GetChildren()
+					for i = 1, #children do
+						local child = children[i]
+						if child ~= terrain and child ~= cam and child ~= localCh then
+							if child:IsA("Model") then
+								if not self._npcSet[child] and not self._customCharToPlayer[child] then
+									local hum = child:FindFirstChildOfClass("Humanoid")
+									if hum then
+										if not self:GetPlayerFromCharacter(child) then
+											self:_finishRegisterNPC(child, dir, hum)
+										end
+										budget = budget + 8
+									else
+										top        = top + 1
+										stack[top] = child
+										budget     = budget + 1
+									end
+								end
+							elseif not child:IsA("BasePart")
+								and not child:IsA("Tool")
+								and not child:IsA("Accoutrement") then
+								top        = top + 1
+								stack[top] = child
+								budget     = budget + 1
+							else
+								budget = budget + 1
+							end
+						end
+					end
+
+					if budget >= DESC_SCAN_SLICE and top > 0 then
+						budget = 0
+						task_wait()
+					end
+				end
+			end
+		end)
 	else
 		self._npcConnections:Connect(dir.ChildAdded, function(desc)
 			if not desc:IsA("Model") then return end
@@ -1878,7 +1998,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 					and not self._destroyed
 					and self._generation == gen
 					and self._dirUidMap[dir] == uid then
-					self:_registerNPC(desc, dir)
+					self:_registerNPC(desc, dir, false)
 				end
 			end)
 		end, uid .. "_ChildAdded")
@@ -1887,39 +2007,41 @@ function Manager:_activateDirectory(dir, useDescendants)
 			if not desc:IsA("Model") then return end
 			self:_unregisterNPC(desc)
 		end, uid .. "_ChildRemoved")
-	end
 
-	local raw = useDescendants and dir:GetDescendants() or dir:GetChildren()
-	local candidates = {}
-	for i = 1, #raw do
-		local inst = raw[i]
-		if inst:IsA("Model") then
-			candidates[#candidates + 1] = inst
-		end
-	end
-
-	if #candidates > 0 then
-		task_spawn(function()
-			local BUDGET_LIMIT = 600
-			local budget       = 0
-			local count        = #candidates
-
-			for i = 1, count do
-				if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
-					return
-				end
-
-				local cand   = candidates[i]
-				local hadHum = cand.Parent ~= nil and cand:FindFirstChildOfClass("Humanoid") ~= nil
-				self:_registerNPC(cand, dir)
-				budget = budget + (hadHum and 10 or 1)
-
-				if budget >= BUDGET_LIMIT and i < count then
-					budget = 0
-					task_wait()
-				end
+		local raw = dir:GetChildren()
+		local candidates = {}
+		for i = 1, #raw do
+			local inst = raw[i]
+			if inst:IsA("Model") then
+				candidates[#candidates + 1] = inst
 			end
-		end)
+		end
+
+		if #candidates > 0 then
+			task_spawn(function()
+				local BUDGET_LIMIT = 400
+				local budget       = 0
+				local count        = #candidates
+
+				for i = 1, count do
+					if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
+						return
+					end
+
+					local cand = candidates[i]
+					if cand.Parent ~= nil then
+						local hadHum = cand:FindFirstChildOfClass("Humanoid") ~= nil
+						self:_registerNPC(cand, dir, true)
+						budget = budget + (hadHum and 8 or 1)
+					end
+
+					if budget >= BUDGET_LIMIT and i < count then
+						budget = 0
+						task_wait()
+					end
+				end
+			end)
+		end
 	end
 
 	return uid
@@ -1947,7 +2069,7 @@ function Manager:_deactivateDirectoryInstance(instance)
 	end
 
 	local pendingModels = {}
-	for model, owner in pairs(self._pendingWatchDirs) do
+	for model, owner in self._pendingWatchDirs do
 		if owner == instance then
 			pendingModels[#pendingModels + 1] = model
 		end
@@ -1957,7 +2079,7 @@ function Manager:_deactivateDirectoryInstance(instance)
 	end
 
 	local toRemove = {}
-	for model, owner in pairs(self._npcDirOwners) do
+	for model, owner in self._npcDirOwners do
 		if owner == instance then
 			toRemove[#toRemove + 1] = model
 		end
@@ -1967,51 +2089,116 @@ function Manager:_deactivateDirectoryInstance(instance)
 	end
 end
 
+local function refreshSinglePlayerObserver(pd, hasTarget)
+	if pd._tracked then
+		if hasTarget then
+			if pd._limbObserver then
+				pd._limbObserver:Refresh()
+			elseif pd._character then
+				pd:_setupLimbTracking(pd._character)
+			end
+		else
+			pd:_teardownLimbTracking()
+		end
+	end
+end
+
+local function refreshSingleNPCObserver(data, hasTarget)
+	if data._tracked then
+		if hasTarget then
+			if data._limbObserver then
+				data._limbObserver:Refresh()
+			else
+				data:_setupLimbTracking()
+			end
+		else
+			data:_teardownLimbTracking()
+		end
+	end
+end
+
 function Manager:_refreshAllLimbObservers()
 	local hasTarget = self._limbPath ~= nil
+	local token     = {}
+	self._limbRefreshToken = token
 
-	for _, pd in pairs(self._playerTable) do
-		if self._destroyed or not self._running then return end
+	local processed  = 0
+	local deferredPD = nil
+	local deferredND = nil
+
+	for _, pd in self._playerTable do
+		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
 		if pd._tracked then
-			if hasTarget then
-				if pd._limbObserver then
-					pd._limbObserver:Refresh()
-				elseif pd._character then
-					pd:_setupLimbTracking(pd._character)
-				end
+			if processed < LIMB_REFRESH_SYNC_CAP then
+				processed = processed + 1
+				refreshSinglePlayerObserver(pd, hasTarget)
 			else
-				pd:_teardownLimbTracking()
+				if not deferredPD then deferredPD = {} end
+				deferredPD[#deferredPD + 1] = pd
 			end
 		end
 	end
 
-	for _, data in pairs(self._npcSet) do
-		if self._destroyed or not self._running then return end
+	for _, data in self._npcSet do
+		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
 		if data._tracked then
-			if hasTarget then
-				if data._limbObserver then
-					data._limbObserver:Refresh()
-				else
-					data:_setupLimbTracking()
-				end
+			if processed < LIMB_REFRESH_SYNC_CAP then
+				processed = processed + 1
+				refreshSingleNPCObserver(data, hasTarget)
 			else
-				data:_teardownLimbTracking()
+				if not deferredND then deferredND = {} end
+				deferredND[#deferredND + 1] = data
 			end
 		end
 	end
+
+	if not deferredPD and not deferredND then return end
+
+	task_spawn(function()
+		task_wait()
+		local slice = 0
+		if deferredPD then
+			for i = 1, #deferredPD do
+				if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
+				local pd = deferredPD[i]
+				if not pd._destroyed and self._playerTable[pd.player] == pd then
+					refreshSinglePlayerObserver(pd, self._limbPath ~= nil)
+					slice = slice + 1
+					if slice >= LIMB_REFRESH_SYNC_CAP then
+						slice = 0
+						task_wait()
+					end
+				end
+			end
+		end
+		if deferredND then
+			for i = 1, #deferredND do
+				if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
+				local data = deferredND[i]
+				if not data._destroyed and self._npcSet[data.model] == data then
+					refreshSingleNPCObserver(data, self._limbPath ~= nil)
+					slice = slice + 1
+					if slice >= LIMB_REFRESH_SYNC_CAP then
+						slice = 0
+						task_wait()
+					end
+				end
+			end
+		end
+	end)
 end
 
 function Manager:_refreshAllRequireAnchor()
 	local req = self._settings.REQUIRE_ANCHOR ~= false
 
-	for _, pd in pairs(self._playerTable) do
+	for _, pd in self._playerTable do
 		if self._destroyed or not self._running then return end
 		if pd._characterObserver then
 			pd._characterObserver:SetRequireAnchor(req)
 		end
 	end
 
-	for _, data in pairs(self._npcSet) do
+	for _, data in self._npcSet do
 		if self._destroyed or not self._running then return end
 		if data._observer then
 			data._observer:SetRequireAnchor(req)
@@ -2023,7 +2210,7 @@ function Manager:_rescanNPCFilter()
 	if self._destroyed or not self._running or not self._npcConnsStarted then return end
 
 	local snapshot = {}
-	for model, data in pairs(self._npcSet) do
+	for model, data in self._npcSet do
 		snapshot[#snapshot + 1] = { model = model, data = data }
 	end
 
@@ -2071,7 +2258,7 @@ end
 function Manager:_applyStoredCustomCharacters()
 	if not self._running or not self._settings.PLAYER_ENABLED then return end
 	local lp = getLocalPlayer()
-	for player, model in pairs(self._customPlayerChars) do
+	for player, model in self._customPlayerChars do
 		if not isLiveInstance(player) or not isLiveInstance(model) then
 			self._customPlayerChars[player] = nil
 			if model and self._customCharToPlayer[model] == player then
@@ -2259,7 +2446,7 @@ function Manager:_stopPlayerTracking()
 	end
 
 	local toDestroy = {}
-	for _, pd in pairs(self._playerTable) do
+	for _, pd in self._playerTable do
 		toDestroy[#toDestroy + 1] = pd
 	end
 	table_clear(self._playerTable)
@@ -2283,7 +2470,7 @@ function Manager:_stopNPCTracking()
 	self:_clearAllPendingNPCWatches()
 
 	local npcDataList = {}
-	for _, data in pairs(self._npcSet) do
+	for _, data in self._npcSet do
 		if data then npcDataList[#npcDataList + 1] = data end
 	end
 	table_clear(self._npcSet)
@@ -2314,7 +2501,8 @@ end
 
 function Manager:Stop()
 	if self._destroyed or not self._running then return end
-	self._running = false
+	self._running          = false
+	self._limbRefreshToken = nil
 
 	self:_stopNPCTracking()
 	self:_stopPlayerTracking()
@@ -2458,7 +2646,7 @@ function Manager:Set(key, value)
 
 	if key == "CUSTOM_CHARACTER_SYSTEM" then
 		if self._running and self._playerConnsStarted then
-			for p, pd in pairs(self._playerTable) do
+			for p, pd in self._playerTable do
 				if not self._running or self._destroyed then break end
 				pd:_updateCharacterModeSignals()
 				if not value then
@@ -2499,7 +2687,7 @@ function Manager:Set(key, value)
 	end
 
 	if key == "TEAM_MODE" and self._running then
-		for _, pd in pairs(self._playerTable) do
+		for _, pd in self._playerTable do
 			if not self._running or self._destroyed then break end
 			pd:_updateTeamSignal()
 		end
@@ -2510,7 +2698,7 @@ function Manager:Set(key, value)
 		or key == "DISPLAY_NAME_PATTERN" or key == "PLAYER_FILTER"
 		or key == "PLAYER_WHITELIST" or key == "PLAYER_BLACKLIST" then
 		if self._running then
-			for _, pd in pairs(self._playerTable) do
+			for _, pd in self._playerTable do
 				if not self._running or self._destroyed then break end
 				pd:EvaluateFilter()
 			end
