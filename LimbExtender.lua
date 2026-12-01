@@ -9,14 +9,18 @@ local table_clear    = table.clear
 local table_clone    = table.clone
 local math_max       = math.max
 local math_min       = math.min
+local math_abs       = math.abs
 local math_floor     = math.floor
 local math_ceil      = math.ceil
 local math_sqrt      = math.sqrt
 local math_clamp     = math.clamp
 local task_spawn     = task.spawn
 local task_defer     = task.defer
+local task_delay     = task.delay
 local task_wait      = task.wait
 local os_clock       = os.clock
+local string_byte    = string.byte
+local string_sub     = string.sub
 local string_find    = string.find
 local string_match   = string.match
 local string_lower   = string.lower
@@ -34,19 +38,24 @@ end
 local limbData = globalEnv.limbExtenderData or {}
 globalEnv.limbExtenderData = limbData
 
-limbData.limbBlocked        = limbData.limbBlocked        or setmetatable({}, { __mode = "k" })
-limbData.ownWatchCallbacks  = limbData.ownWatchCallbacks  or setmetatable({}, { __mode = "k" })
-limbData._spoofReadKeys     = limbData._spoofReadKeys     or {}
-limbData._spoofWriteKeys    = limbData._spoofWriteKeys    or {}
-limbData._gameScriptSources = limbData._gameScriptSources or {}
-limbData.chamsIdCounter     = limbData.chamsIdCounter     or 0
-limbData._hooksV2Installed  = limbData._hooksV2Installed  or false
+limbData.limbBlocked          = limbData.limbBlocked          or setmetatable({}, { __mode = "k" })
+limbData.ownWatchCallbacks    = limbData.ownWatchCallbacks    or setmetatable({}, { __mode = "k" })
+limbData._spoofReadKeys       = limbData._spoofReadKeys       or {}
+limbData._spoofWriteKeys      = limbData._spoofWriteKeys      or {}
+limbData._cleanPassKeys       = limbData._cleanPassKeys       or {}
+limbData._spoofFirstByte      = limbData._spoofFirstByte      or {}
+limbData._gameScriptSources   = limbData._gameScriptSources   or {}
+limbData.chamsIdCounter       = limbData.chamsIdCounter       or 0
+limbData._hooksV2Installed    = limbData._hooksV2Installed    or false
+limbData._propSigHookInstalled = limbData._propSigHookInstalled or false
+limbData._active              = limbData._active              or false
 
 local function terminateExisting()
 	if type(limbData.terminate) == "function" then
 		pcall(limbData.terminate)
 		limbData.terminate = nil
 	end
+	limbData._active = false
 end
 
 local hasLoadstring               = type(loadstring) == "function"
@@ -58,8 +67,13 @@ local hasCheckcaller              = type(checkcaller) == "function"
 local hasGetconnections           = type(getconnections) == "function"
 local hasNewcclosure              = type(newcclosure) == "function"
 local hasHookmetamethod           = type(hookmetamethod) == "function"
+local hasHookfunction             = type(hookfunction) == "function"
 local hasGetrawmetatable          = type(getrawmetatable) == "function"
 local hasSetreadonly              = type(setreadonly) == "function"
+
+if hasGetPropSig and not limbData._origGetPropSig then
+	limbData._origGetPropSig = rawGetPropChangedSig
+end
 
 local hasOthHook, othHookFn, othUnhookFn = false, nil, nil
 if type(oth) == "table" then
@@ -128,9 +142,13 @@ local function endElevated(prevIdentity)
 	end
 end
 
-local BATCH_SIZE               = 64
+local COSMETIC_BATCH_SIZE      = 16
+local LATE_SWEEP_BATCH_SIZE    = 10
 local DYNAMIC_SLICE_SIZE       = 16
-local SIZE_CHANGE_THRESHOLD_SQ = 0.25
+local DYNAMIC_SCALE_STEPS      = 10
+local DYNAMIC_SCALE_INV_STEPS  = 1 / DYNAMIC_SCALE_STEPS
+local DYNAMIC_HYSTERESIS       = 0.65
+local DIRTY_COALESCE_INTERVAL  = 0.03
 local NON_HRP_ROOT_PRIORITY    = -127
 local DIST_MAX_PAD             = 5
 local DIST_MIN_FACTOR          = 0.1
@@ -155,6 +173,8 @@ local LIMB_PROPS = {
 	Size                 = { writable = true,  staticWatch = false, valType = "Vector3" },
 	Transparency         = { writable = true,  staticWatch = true,  valType = "number"  },
 	CanCollide           = { writable = true,  staticWatch = true,  valType = "boolean" },
+	CanTouch             = { writable = true,  staticWatch = true,  valType = "boolean" },
+	CastShadow           = { writable = true,  staticWatch = true,  valType = "boolean" },
 	Massless             = { writable = true,  staticWatch = true,  valType = "boolean" },
 	RootPriority         = { writable = true,  staticWatch = true,  valType = "int8"    },
 	Mass                 = { writable = false, staticWatch = false },
@@ -167,6 +187,8 @@ local PROP_ALIASES = {
 	size                 = "Size",
 	transparency         = "Transparency",
 	canCollide           = "CanCollide",
+	canTouch             = "CanTouch",
+	castShadow           = "CastShadow",
 	massless             = "Massless",
 	rootPriority         = "RootPriority",
 	mass                 = "Mass",
@@ -175,25 +197,66 @@ local PROP_ALIASES = {
 	assemblyCenterOfMass = "AssemblyCenterOfMass",
 }
 
+local HOT_CLEAN_KEYS = {
+	"Position", "CFrame", "Parent", "Name", "ClassName",
+	"Orientation", "Rotation", "Velocity",
+	"AssemblyLinearVelocity", "AssemblyAngularVelocity",
+	"LocalTransparencyModifier", "Color", "BrickColor", "Material",
+	"Anchored", "Archivable", "CanQuery", "Locked", "Reflectance", "Shape",
+	"PivotOffset", "Origin", "ExtentsSize", "PrimaryPart",
+	"Health", "MaxHealth", "RigType", "WalkSpeed", "JumpPower",
+	"Visible", "Enabled", "Adornee", "Text", "From", "To",
+	"ViewportSize", "FieldOfView", "FieldOfViewMode", "CurrentCamera",
+	"RightVector", "UpVector", "LookVector", "XVector", "YVector", "ZVector",
+	"X", "Y", "Z", "Magnitude", "Unit",
+	"UserId", "Team", "Character", "DisplayName",
+	"FindFirstChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA",
+	"FindFirstAncestorWhichIsA", "GetChildren", "GetDescendants",
+	"IsA", "IsDescendantOf", "WaitForChild", "GetPivot", "Raycast",
+}
+
 local CLAMPED_UNIT_KEYS = {
 	LIMB_TRANSPARENCY          = true,
 	CHAMS_FILL_TRANSPARENCY    = true,
 	CHAMS_OUTLINE_TRANSPARENCY = true,
 }
 
-local ALL_BLOCKED_PROPS  = {}
-local STATIC_WATCH_PROPS = {}
-local spoofReadKeys      = limbData._spoofReadKeys
-local spoofWriteKeys     = limbData._spoofWriteKeys
+local ESP_DIRECT_KEY_MAP = {
+	ESP_COLOR           = "Color",
+	ESP_BOX3D_COLOR     = "Box3DColor",
+	ESP_HEALTH_COLOR    = "HealthColor",
+	ESP_EMPTY_COLOR     = "EmptyColor",
+	ESP_SKELETON_COLOR  = "SkeletonColor",
+	ESP_TEXT_COLOR      = "TextColor",
+	ESP_TEXT_SIZE       = "TextSize",
+	ESP_DISTANCE        = "ShowDistance",
+	ESP_OFFSCREEN_POINT = "UseOffscreenPoint",
+	ESP_FILTER_LOCAL    = "FilterLocalCharacter",
+	ESP_TRACER_ORIGIN   = "TracerOrigin",
+	ESP_CAN_DRAW        = "CanDraw",
+}
+
+local SWEPT_BLOCKED_PROPS = {}
+local STATIC_WATCH_PROPS  = {}
+local spoofReadKeys       = limbData._spoofReadKeys
+local spoofWriteKeys      = limbData._spoofWriteKeys
+local cleanPassKeys       = limbData._cleanPassKeys
+local spoofFirstByte      = limbData._spoofFirstByte
 
 table_clear(spoofReadKeys)
 table_clear(spoofWriteKeys)
+table_clear(cleanPassKeys)
+table_clear(spoofFirstByte)
 
-for prop, info in pairs(LIMB_PROPS) do
+for i = 1, #HOT_CLEAN_KEYS do
+	cleanPassKeys[HOT_CLEAN_KEYS[i]] = true
+end
+
+for prop, info in LIMB_PROPS do
 	local origField = "Original" .. prop
-	ALL_BLOCKED_PROPS[#ALL_BLOCKED_PROPS + 1] = prop
 	spoofReadKeys[prop] = origField
 	if info.writable then
+		SWEPT_BLOCKED_PROPS[#SWEPT_BLOCKED_PROPS + 1] = prop
 		spoofWriteKeys[prop] = origField
 	end
 	if info.staticWatch then
@@ -201,7 +264,7 @@ for prop, info in pairs(LIMB_PROPS) do
 	end
 end
 
-for alias, canon in pairs(PROP_ALIASES) do
+for alias, canon in PROP_ALIASES do
 	spoofReadKeys[alias] = spoofReadKeys[canon]
 	if spoofWriteKeys[canon] then
 		spoofWriteKeys[alias] = spoofWriteKeys[canon]
@@ -218,9 +281,20 @@ if limbData._hooksV2DynamicCOM then
 	spoofReadKeys.assemblyCenterOfMass = READ_SPECIAL_COM
 end
 
+for k in spoofReadKeys do
+	cleanPassKeys[k] = nil
+	local b = string_byte(k, 1)
+	if b then
+		spoofFirstByte[b] = true
+	end
+end
+
 local function normalizeSpoofKey(key)
-	if type(key) == "string" and string_find(key, "\0", 1, true) then
-		return string_match(key, "^([^\0]+)") or key
+	if type(key) == "string" and spoofFirstByte[string_byte(key, 1)] then
+		local nulPos = string_find(key, "\0", 1, true)
+		if nulPos then
+			return nulPos > 1 and string_sub(key, 1, nulPos - 1) or key
+		end
 	end
 	return key
 end
@@ -279,6 +353,7 @@ local SCHEMA = {
 	LIMB_SIZE                  = { default = 15,      kind = "cosmetic" },
 	LIMB_TRANSPARENCY          = { default = 0.7,     kind = "cosmetic" },
 	LIMB_CAN_COLLIDE           = { default = false,   kind = "cosmetic" },
+	LIMB_CAN_TOUCH             = { default = false,   kind = "cosmetic" },
 	FORCEFIELD_CHECK           = { default = false,   kind = "manager",  manager = "FORCEFIELD_CHECK" },
 	ALT_RESET_LIMB_ON_DEATH    = { default = true,    kind = "manager",  manager = "STOP_TRACKING_ON_DEATH" },
 	PLAYER_ENABLED             = { default = true,    kind = "manager",  manager = "PLAYER_ENABLED" },
@@ -345,7 +420,7 @@ local function cloneDeep(src, seen)
 	seen = seen or {}
 	local copy = table_clone(src)
 	seen[src] = copy
-	for k, v in pairs(copy) do
+	for k, v in copy do
 		if type(v) == "table" then
 			copy[k] = cloneDeep(v, seen)
 		end
@@ -366,10 +441,10 @@ local function tablesShallowEqual(a, b)
 	for i = 1, na do
 		if a[i] ~= b[i] then return false end
 	end
-	for k, v in pairs(a) do
+	for k, v in a do
 		if b[k] ~= v then return false end
 	end
-	for k in pairs(b) do
+	for k in b do
 		if a[k] == nil then return false end
 	end
 	return true
@@ -377,19 +452,19 @@ end
 
 local function mergeSettings(user)
 	local s = {}
-	for key, meta in pairs(SCHEMA) do
+	for key, meta in SCHEMA do
 		local def = meta.default
 		if def ~= nil then
 			s[key] = type(def) == "table" and cloneDeep(def) or def
 		end
 	end
 	if type(user) ~= "table" then return s end
-	for key, val in pairs(user) do
+	for key, val in user do
 		local meta = SCHEMA[key]
 		if meta then
 			if meta.merge then
 				if type(val) == "table" and type(s[key]) == "table" then
-					for fk, fv in pairs(val) do
+					for fk, fv in val do
 						s[key][fk] = fv
 					end
 				end
@@ -642,7 +717,8 @@ local function getRealPropSig(entry, limb, prop)
 	end
 	local sig = propSigs[prop]
 	if not sig and hasGetPropSig then
-		local ok, s = pcall(rawGetPropChangedSig, limb, prop)
+		local origFn = limbData._origGetPropSig or rawGetPropChangedSig
+		local ok, s = pcall(origFn, limb, prop)
 		if ok and s then
 			sig = s
 			propSigs[prop] = s
@@ -707,16 +783,16 @@ local function sweepEntrySignals(entry, limb, propName, forceResweep)
 	end
 
 	if not propName then
-		for i = 1, #ALL_BLOCKED_PROPS do
-			local p = ALL_BLOCKED_PROPS[i]
+		for i = 1, #SWEPT_BLOCKED_PROPS do
+			local p = SWEPT_BLOCKED_PROPS[i]
 			if forceResweep or not sweptProps[p] then
 				sweptProps[p] = true
 				migrateSignalConnections(getRealPropSig(entry, limb, p), p, entry)
 			end
 		end
-	elseif spoofWriteKeys[propName] then
+	else
 		local canon = PROP_ALIASES[propName] or propName
-		if forceResweep or not sweptProps[canon] then
+		if LIMB_PROPS[canon] and (forceResweep or not sweptProps[canon]) then
 			sweptProps[canon] = true
 			migrateSignalConnections(getRealPropSig(entry, limb, canon), canon, entry)
 		end
@@ -749,8 +825,8 @@ local function beginSuppressedWrite(entry, limb, propName)
 
 	local bucket = collectTempDisabled(entry._realChangedSig, nil)
 	if not propName then
-		for i = 1, #ALL_BLOCKED_PROPS do
-			bucket = collectTempDisabled(getRealPropSig(entry, limb, ALL_BLOCKED_PROPS[i]), bucket)
+		for i = 1, #SWEPT_BLOCKED_PROPS do
+			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket)
 		end
 	elseif spoofWriteKeys[propName] then
 		local canon = PROP_ALIASES[propName] or propName
@@ -822,6 +898,12 @@ local function rawRestoreBody(entry, limb)
 	if limb.CanCollide ~= entry.OriginalCanCollide then
 		limb.CanCollide = entry.OriginalCanCollide
 	end
+	if entry.OriginalCanTouch ~= nil and limb.CanTouch ~= entry.OriginalCanTouch then
+		limb.CanTouch = entry.OriginalCanTouch
+	end
+	if entry.OriginalCastShadow ~= nil and limb.CastShadow ~= entry.OriginalCastShadow then
+		limb.CastShadow = entry.OriginalCastShadow
+	end
 	if entry.TargetMassless ~= nil and limb.Massless ~= entry.OriginalMassless then
 		limb.Massless = entry.OriginalMassless
 	end
@@ -849,7 +931,7 @@ end
 local function cleanupEntrySignals(entry, limb, limbAlive)
 	local realSignals = entry._realSignals
 	if realSignals then
-		for _, be in pairs(realSignals) do
+		for _, be in realSignals do
 			be:Destroy()
 		end
 		entry._realSignals = nil
@@ -861,6 +943,7 @@ local function cleanupEntrySignals(entry, limb, limbAlive)
 	entry._changedSwept    = nil
 	entry._sweptProps      = nil
 	entry._disabledConnSet = nil
+	entry._proxReswept     = nil
 
 	local disabledConns = entry._disabledConns
 	entry._disabledConns = nil
@@ -875,19 +958,34 @@ local function cleanupEntrySignals(entry, limb, limbAlive)
 	end
 end
 
-local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(inst, prop)
+limbData._getPropSigHandler = function(inst, prop)
 	local data = limbBlocked[inst]
 	if data and not data._internalWrite and type(prop) == "string" and (not hasCheckcaller or not checkcaller()) then
 		local clean = normalizeSpoofKey(prop)
 		local canon = PROP_ALIASES[clean] or clean
 		if LIMB_PROPS[canon] then
+			sweepEntrySignals(data, inst, canon, false)
 			local okSigObj, sig = pcall(getOrCreateSignalPair, data, canon)
 			if okSigObj and sig then
+				return true, sig
+			end
+		end
+	end
+	return false, nil
+end
+
+local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(inst, prop)
+	if limbData._active then
+		local handler = limbData._getPropSigHandler
+		if handler then
+			local hit, sig = handler(inst, prop)
+			if hit then
 				return sig
 			end
 		end
 	end
-	return rawGetPropChangedSig(inst, prop)
+	local origFn = limbData._origGetPropSig or rawGetPropChangedSig
+	return origFn(inst, prop)
 end) or nil
 
 limbData._readSpoof = function(data, key, preTag)
@@ -904,6 +1002,7 @@ limbData._readSpoof = function(data, key, preTag)
 	if type(tag) == "string" then
 		return true, data[tag]
 	elseif tag == READ_SPECIAL_CHANGED then
+		sweepEntrySignals(data, data.Limb, nil, false)
 		local okSigObj, sig = pcall(getOrCreateSignalPair, data, "Changed")
 		if okSigObj and sig then
 			return true, sig
@@ -974,54 +1073,57 @@ end
 
 if hasCheckcaller and not limbData._hooksV2Installed then
 	local originalIndex, originalNewIndex
+	local activeLimbBlocked  = limbBlocked
+	local activeCleanPass    = cleanPassKeys
+	local activeSpoofRead    = spoofReadKeys
+	local activeSpoofWrite   = spoofWriteKeys
 
-	local function rawIndexHook(...)
-		local self = select(1, ...)
-		local data = limbBlocked[self]
-		if data and not data._internalWrite and not checkcaller() then
-			local key = select(2, ...)
-			local tag = spoofReadKeys[key]
-			if not tag then
-				local clean = normalizeSpoofKey(key)
-				if clean ~= key then
-					tag = spoofReadKeys[clean]
+	local function rawIndexHook(self, key)
+		if limbData._active and not activeCleanPass[key] then
+			local data = activeLimbBlocked[self]
+			if data and not data._internalWrite and not checkcaller() then
+				local tag = activeSpoofRead[key]
+				if not tag then
+					local clean = normalizeSpoofKey(key)
+					if clean ~= key then
+						tag = activeSpoofRead[clean]
+					end
 				end
-			end
-			if tag then
-				if type(tag) == "string" then
-					return data[tag]
-				end
-				local readSpoof = limbData._readSpoof
-				if readSpoof then
-					local hit, val = readSpoof(data, key, tag)
-					if hit then
-						return val
+				if tag then
+					if type(tag) == "string" then
+						return data[tag]
+					end
+					local readSpoof = limbData._readSpoof
+					if readSpoof then
+						local hit, val = readSpoof(data, key, tag)
+						if hit then
+							return val
+						end
 					end
 				end
 			end
 		end
-		return originalIndex(...)
+		return originalIndex(self, key)
 	end
 
-	local function rawNewIndexHook(...)
-		local self = select(1, ...)
-		local data = limbBlocked[self]
-		if data and not data._internalWrite and not checkcaller() then
-			local key = select(2, ...)
-			local clean = spoofWriteKeys[key] and key or normalizeSpoofKey(key)
-			if spoofWriteKeys[clean] then
-				local writeSpoof = limbData._writeSpoof
-				local value = select(3, ...)
-				if writeSpoof and writeSpoof(self, data, clean, value) then
-					return
+	local function rawNewIndexHook(self, key, value)
+		if limbData._active and not activeCleanPass[key] then
+			local data = activeLimbBlocked[self]
+			if data and not data._internalWrite and not checkcaller() then
+				local clean = activeSpoofWrite[key] and key or normalizeSpoofKey(key)
+				if activeSpoofWrite[clean] then
+					local writeSpoof = limbData._writeSpoof
+					if writeSpoof and writeSpoof(self, data, clean, value) then
+						return
+					end
 				end
 			end
 		end
-		return originalNewIndex(...)
+		return originalNewIndex(self, key, value)
 	end
 
-	local idxClosure     = rawIndexHook
-	local newIdxClosure  = rawNewIndexHook
+	local idxClosure     = wrapC(rawIndexHook)
+	local newIdxClosure  = wrapC(rawNewIndexHook)
 	local indexHooked    = false
 	local newIndexHooked = false
 
@@ -1089,6 +1191,43 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	end
 end
 
+if hasCheckcaller and hasGetPropSig and spoofedGetPropChangedSignal and not limbData._propSigHookInstalled then
+	local propSigHooked = false
+	if hasOthHook and executorName ~= "potassium" then
+		local okH, origSig = pcall(othHookFn, rawGetPropChangedSig, spoofedGetPropChangedSignal)
+		if okH and origSig then
+			limbData._origGetPropSig = origSig
+			local okTest, testSig = pcall(game.GetPropertyChangedSignal, Workspace, "Name")
+			if okTest and typeof(testSig) == "RBXScriptSignal" then
+				propSigHooked = true
+			else
+				limbData._origGetPropSig = rawGetPropChangedSig
+				if othUnhookFn then
+					pcall(othUnhookFn, rawGetPropChangedSig, spoofedGetPropChangedSignal)
+				end
+			end
+		end
+	end
+
+	if not propSigHooked and hasHookfunction then
+		local okH, origSig = pcall(hookfunction, rawGetPropChangedSig, spoofedGetPropChangedSignal)
+		if okH and origSig then
+			limbData._origGetPropSig = origSig
+			local okTest, testSig = pcall(game.GetPropertyChangedSignal, Workspace, "Name")
+			if okTest and typeof(testSig) == "RBXScriptSignal" then
+				propSigHooked = true
+			else
+				pcall(hookfunction, rawGetPropChangedSig, origSig)
+				limbData._origGetPropSig = rawGetPropChangedSig
+			end
+		end
+	end
+
+	if propSigHooked then
+		limbData._propSigHookInstalled = true
+	end
+end
+
 local function recalcEntryDistFields(entry, rangeMult)
 	local radius = entry.LimbRadius
 	if not radius then return end
@@ -1096,6 +1235,7 @@ local function recalcEntryDistFields(entry, rangeMult)
 	entry._minDistSq  = (radius * DIST_MIN_FACTOR) ^ 2
 	local rangeSq     = entry._maxDistSq - entry._minDistSq
 	entry._rangeInvSq = (rangeSq > 0) and (1 / rangeSq) or 0
+	entry._scaleStep  = nil
 end
 
 local function applyEntryTargets(entry, newVec, isHRP, settings)
@@ -1103,6 +1243,8 @@ local function applyEntryTargets(entry, newVec, isHRP, settings)
 	entry.TargetSize         = newVec
 	entry.TargetTransparency = settings.LIMB_TRANSPARENCY
 	entry.TargetCanCollide   = settings.LIMB_CAN_COLLIDE
+	entry.TargetCanTouch     = settings.LIMB_CAN_TOUCH == true
+	entry.TargetCastShadow   = false
 	if isHRP then
 		entry.TargetMassless     = nil
 		entry.TargetRootPriority = nil
@@ -1114,38 +1256,69 @@ local function applyEntryTargets(entry, newVec, isHRP, settings)
 	recalcEntryDistFields(entry, settings.DYNAMIC_SCALE_RANGE_MULT or 1.0)
 end
 
-local function evalDynamicSize(entry, limbPos, localPos)
+local function evalDynamicStep(entry, limbPos, localPos)
 	local baseSize  = entry.BaseTargetSize
 	local origSize  = entry.OriginalSize
 	local maxDistSq = entry._maxDistSq
 	if not baseSize or not origSize or not maxDistSq or not localPos then
-		return baseSize, "max"
+		return DYNAMIC_SCALE_STEPS
 	end
 
 	local diff   = limbPos - localPos
 	local sqDist = diff:Dot(diff)
 	if sqDist >= maxDistSq then
-		return baseSize, "max"
+		return DYNAMIC_SCALE_STEPS
 	end
 
 	local minDistSq  = entry._minDistSq
 	local rangeInvSq = entry._rangeInvSq
 	if not rangeInvSq or rangeInvSq <= 0 then
-		return baseSize, "max"
+		return DYNAMIC_SCALE_STEPS
 	end
 	if sqDist <= minDistSq then
-		return origSize, "min"
+		return 0
 	end
 
-	local factor = math_sqrt(math_clamp((sqDist - minDistSq) * rangeInvSq, 0, 1))
-	return origSize:Lerp(baseSize, factor), nil
+	local factor     = math_sqrt(math_clamp((sqDist - minDistSq) * rangeInvSq, 0, 1))
+	local continuous = factor * DYNAMIC_SCALE_STEPS
+	local prevStep   = entry._scaleStep
+
+	if prevStep ~= nil and prevStep > 0 and prevStep < DYNAMIC_SCALE_STEPS then
+		if math_abs(continuous - prevStep) < DYNAMIC_HYSTERESIS then
+			return prevStep
+		end
+	end
+
+	local nextStep = (continuous + 0.5) // 1
+	if nextStep < 1 then
+		nextStep = 1
+	elseif nextStep >= DYNAMIC_SCALE_STEPS then
+		nextStep = DYNAMIC_SCALE_STEPS - 1
+	end
+	return nextStep
 end
 
-local function writeLimbSize(entry, limb, targetSize, boundState)
-	setLimbPropSuppressed(entry, limb, "Size", targetSize)
+local function stepToSizeAndBound(entry, step)
+	if step >= DYNAMIC_SCALE_STEPS then
+		return entry.BaseTargetSize, "max"
+	elseif step <= 0 then
+		return entry.OriginalSize, "min"
+	end
+	return entry.OriginalSize:Lerp(entry.BaseTargetSize, step * DYNAMIC_SCALE_INV_STEPS), nil
+end
+
+local function writeLimbSize(entry, limb, targetSize, boundState, step)
+	if limbData._hooksV2Installed then
+		entry._internalWrite = true
+		pcall(rawWriteSize, limb, targetSize)
+		entry._internalWrite = false
+	else
+		setLimbPropSuppressed(entry, limb, "Size", targetSize)
+	end
 	entry.TargetSize   = targetSize
 	entry._appliedSize = targetSize
 	entry._scaleBound  = boundState
+	entry._scaleStep   = step
 end
 
 local function connectPropWatch(entry, limb, propName, targetField)
@@ -1234,17 +1407,22 @@ function LimbExtender:_saveEntryData(char, limb)
 		end
 		entry._appliedSize = nil
 		entry._scaleBound  = nil
+		entry._scaleStep   = nil
+		entry._proxReswept = nil
 	else
 		entry = {}
 		cache[char] = entry
 		self._cacheCount = self._cacheCount + 1
 	end
 
+	entry._internalWrite       = true
 	entry.Character            = char
 	entry.Limb                 = limb
 	entry.OriginalSize         = limb.Size
 	entry.OriginalTransparency = limb.Transparency
 	entry.OriginalCanCollide   = limb.CanCollide
+	entry.OriginalCanTouch     = limb.CanTouch
+	entry.OriginalCastShadow   = limb.CastShadow
 	entry.OriginalMassless     = limb.Massless
 	entry.OriginalRootPriority = limb.RootPriority
 
@@ -1256,7 +1434,10 @@ function LimbExtender:_saveEntryData(char, limb)
 	if limbData._hooksV2Installed then
 		pcall(capturePhysicsSnapshot, entry, limb)
 	end
+	entry._internalWrite = false
+
 	limbBlocked[limb] = entry
+	limbData._active  = true
 
 	return entry
 end
@@ -1325,6 +1506,12 @@ local function rawApplyTargetsBody(entry, limb)
 	if limb.CanCollide ~= entry.TargetCanCollide then
 		limb.CanCollide = entry.TargetCanCollide
 	end
+	if limb.CanTouch ~= entry.TargetCanTouch then
+		limb.CanTouch = entry.TargetCanTouch
+	end
+	if limb.CastShadow ~= entry.TargetCastShadow then
+		limb.CastShadow = entry.TargetCastShadow
+	end
 	if entry.TargetMassless ~= nil and limb.Massless ~= entry.TargetMassless then
 		limb.Massless = entry.TargetMassless
 	end
@@ -1340,17 +1527,23 @@ function LimbExtender:_syncLimbProperties(entry, limb, resetWatchdogs, cachedLoc
 
 	applyEntryTargets(entry, newVec, isHRP, s)
 
-	local appliedSize, boundState
+	local appliedSize, boundState, step
 	if s.DYNAMIC_SCALE_ENABLED then
 		local localPos = cachedLocalPos or self:_getLocalPosition()
-		appliedSize, boundState = evalDynamicSize(entry, limb.Position, localPos)
+		entry._internalWrite = true
+		local limbPos = limb.Position
+		entry._internalWrite = false
+		step = evalDynamicStep(entry, limbPos, localPos)
+		appliedSize, boundState = stepToSizeAndBound(entry, step)
 	else
+		step = DYNAMIC_SCALE_STEPS
 		appliedSize, boundState = newVec, "max"
 	end
 
 	entry.TargetSize   = appliedSize
 	entry._appliedSize = appliedSize
 	entry._scaleBound  = boundState
+	entry._scaleStep   = step
 
 	runSuppressedMultiWrite(entry, limb, rawApplyTargetsBody)
 
@@ -1372,7 +1565,7 @@ function LimbExtender:_enqueueLateSweep(entry)
 			local nextDue   = nil
 
 			local prevId = beginElevated()
-			for item, dueAt in pairs(self._lateSweepQueue) do
+			for item, dueAt in self._lateSweepQueue do
 				if now >= dueAt then
 					self._lateSweepQueue[item] = nil
 					local limb = item.Limb
@@ -1380,7 +1573,7 @@ function LimbExtender:_enqueueLateSweep(entry)
 						sweepEntrySignals(item, limb, nil, true)
 					end
 					processed = processed + 1
-					if processed >= BATCH_SIZE then
+					if processed >= LATE_SWEEP_BATCH_SIZE then
 						nextDue = now
 						break
 					end
@@ -1420,7 +1613,7 @@ function LimbExtender:_enqueueESPRetry(char)
 				break
 			end
 			local prevId = beginElevated()
-			for model, attempts in pairs(self._espRetryQueue) do
+			for model, attempts in self._espRetryQueue do
 				if not model or not model.Parent or self._trackedTargets[model] == nil or self._deadTargets[model] then
 					self._espRetryQueue[model] = nil
 				elseif espTrackSafe(self._ESP, model) or attempts + 1 >= ESP_RETRY_LIMIT then
@@ -1451,7 +1644,7 @@ function LimbExtender:_attachVisuals(char)
 			self._cachedChamsConfig = cfg
 		end
 		self._chamsActive = true
-		pcall(self._CHAMS.addHighlight, char, self._chamsSourceKey, cfg)
+		pcall(self._CHAMS.addHighlight, char, self._chamsSourceKey, cfg, 0, true)
 	end
 end
 
@@ -1523,6 +1716,7 @@ function LimbExtender:_applyLimb(char, limb)
 	if not entry then return end
 
 	self:_syncLimbProperties(entry, limb, true)
+	self:_ensureDynamicLoop()
 
 	if hasGetconnections and limbData._hooksV2Installed then
 		self:_enqueueLateSweep(entry)
@@ -1556,6 +1750,10 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 	cache[char] = nil
 	if self._cacheCount > 0 then
 		self._cacheCount = self._cacheCount - 1
+	end
+	if self._cacheCount <= 0 then
+		limbData._active = false
+		self:_stopDynamicLoop()
 	end
 	table_clear(entry)
 end
@@ -1595,6 +1793,16 @@ function LimbExtender:_removeLimbs(_, char, limb, fromDeath)
 	endElevated(prevId)
 end
 
+function LimbExtender:_ensureDynamicLoop()
+	if self._dynamicScaleConn or not self._running or self._destroyed then return end
+	if not self._settings.DYNAMIC_SCALE_ENABLED or self._cacheCount <= 0 then return end
+	self._dynamicInterval   = resolveUpdateInterval(self._settings.DYNAMIC_SCALE_UPDATE_RATE)
+	self._nextDynamicUpdate = self._dynamicInterval
+	self._dynamicScaleConn  = RunService.Heartbeat:Connect(function(dt)
+		self:_stepDynamicScale(dt)
+	end)
+end
+
 function LimbExtender:_stopDynamicLoop()
 	if self._dynamicScaleConn then
 		self._dynamicScaleConn:Disconnect()
@@ -1629,7 +1837,7 @@ function LimbExtender:_syncESP(skipSet)
 				self:_syncESPLocalCharacter(self._localChar)
 				if self._running then
 					pcall(self._ESP.Start, self._ESP)
-					for char in pairs(self._trackedTargets) do
+					for char in self._trackedTargets do
 						if not self._deadTargets[char] and not espTrackSafe(self._ESP, char) then
 							self:_enqueueESPRetry(char)
 						end
@@ -1665,17 +1873,17 @@ function LimbExtender:_syncChams(skipSet)
 					self._chamsActive = true
 					if wasActive and type(chamsModule.updateSource) == "function" and type(chamsModule.isHighlighted) == "function" then
 						pcall(chamsModule.updateSource, self._chamsSourceKey, config)
-						for char in pairs(self._trackedTargets) do
+						for char in self._trackedTargets do
 							if not self._deadTargets[char] and not chamsModule.isHighlighted(char, self._chamsSourceKey) then
-								pcall(chamsModule.addHighlight, char, self._chamsSourceKey, config)
+								pcall(chamsModule.addHighlight, char, self._chamsSourceKey, config, 0, true)
 							end
 						end
 					else
-						for char in pairs(self._trackedTargets) do
+						for char in self._trackedTargets do
 							if not self._deadTargets[char] then
 								local okUpd, updated = pcall(chamsModule.updateHighlight, char, self._chamsSourceKey, config)
 								if not (okUpd and updated) then
-									pcall(chamsModule.addHighlight, char, self._chamsSourceKey, config)
+									pcall(chamsModule.addHighlight, char, self._chamsSourceKey, config, 0, true)
 								end
 							end
 						end
@@ -1692,7 +1900,7 @@ function LimbExtender:_syncChams(skipSet)
 		if type(self._CHAMS.removeSource) == "function" then
 			pcall(self._CHAMS.removeSource, self._chamsSourceKey)
 		else
-			for char in pairs(self._trackedTargets) do
+			for char in self._trackedTargets do
 				pcall(self._CHAMS.removeHighlight, char, self._chamsSourceKey)
 			end
 		end
@@ -1704,7 +1912,7 @@ function LimbExtender:_teardownAllTargets()
 	local cache = self._playerCache
 	if self._cacheCount > 0 then
 		local chars = {}
-		for char in pairs(cache) do
+		for char in cache do
 			chars[#chars + 1] = char
 		end
 		for i = 1, #chars do
@@ -1717,13 +1925,14 @@ function LimbExtender:_teardownAllTargets()
 		table_clear(cache)
 		self._cacheCount = 0
 	end
+	limbData._active = false
 
 	table_clear(self._espRetryQueue)
 	if self._ESP then
 		if type(self._ESP.ClearCharacters) == "function" then
 			pcall(self._ESP.ClearCharacters, self._ESP)
 		else
-			for char in pairs(self._trackedTargets) do
+			for char in self._trackedTargets do
 				pcall(self._ESP.Untrack, self._ESP, char)
 			end
 		end
@@ -1732,7 +1941,7 @@ function LimbExtender:_teardownAllTargets()
 		if type(self._CHAMS.removeSource) == "function" then
 			pcall(self._CHAMS.removeSource, self._chamsSourceKey)
 		else
-			for char in pairs(self._trackedTargets) do
+			for char in self._trackedTargets do
 				pcall(self._CHAMS.removeHighlight, char, self._chamsSourceKey)
 			end
 		end
@@ -1767,7 +1976,8 @@ function LimbExtender:_drainDirtyWork()
 end
 
 function LimbExtender:_processDirtyWork()
-	self._workScheduled = false
+	self._workScheduled   = false
+	self._lastDirtyFlush  = os_clock()
 	if self._processingWork or not self._running or self._destroyed then return end
 	self._processingWork = true
 	local prevId = beginElevated()
@@ -1782,24 +1992,29 @@ end
 function LimbExtender:_scheduleDirtyWork()
 	if not self._running or self._destroyed or self._processingWork or self._workScheduled then return end
 	self._workScheduled = true
-	task_defer(self._processDirtyWork, self)
+	local elapsed = os_clock() - (self._lastDirtyFlush or 0)
+	if elapsed < DIRTY_COALESCE_INTERVAL and task_delay then
+		task_delay(DIRTY_COALESCE_INTERVAL - elapsed, self._processDirtyWork, self)
+	else
+		task_defer(self._processDirtyWork, self)
+	end
 end
 
 function LimbExtender:_doCosmeticUpdateBatched()
 	if not self._running or self._destroyed or self._cacheCount == 0 then return end
 	local runId   = self._runId
 	local entries = {}
-	for _, entry in pairs(self._playerCache) do
+	for _, entry in self._playerCache do
 		if entry.Limb and entry.Character then
 			entries[#entries + 1] = entry
 		end
 	end
 
 	local dynamicEnabled = self._settings.DYNAMIC_SCALE_ENABLED
-	for i = 1, #entries, BATCH_SIZE do
+	for i = 1, #entries, COSMETIC_BATCH_SIZE do
 		if not self._running or self._destroyed or self._runId ~= runId or self._dirtyCosmetic then return end
 		local localPos = dynamicEnabled and self:_getLocalPosition() or nil
-		local last     = math_min(i + BATCH_SIZE - 1, #entries)
+		local last     = math_min(i + COSMETIC_BATCH_SIZE - 1, #entries)
 		for j = i, last do
 			local entry = entries[j]
 			local limb  = entry.Limb
@@ -1867,7 +2082,7 @@ function LimbExtender:_runGameScriptIfNeeded()
 end
 
 function LimbExtender:_syncAllSizeWatchdogs(dynamicEnabled)
-	for _, entry in pairs(self._playerCache) do
+	for _, entry in self._playerCache do
 		local limb = entry.Limb
 		if limb and limb.Parent then
 			syncSizeWatchdog(entry, limb, dynamicEnabled)
@@ -1879,30 +2094,34 @@ function LimbExtender:_updateSingleDynamicScale(entry, localPos)
 	local limb = entry.Limb
 	if not limb or not limb.Parent or not entry._maxDistSq then return end
 
-	local targetSize, boundState = evalDynamicSize(entry, limb.Position, localPos)
-	if not targetSize then return end
+	entry._internalWrite = true
+	local limbPos = limb.Position
+	entry._internalWrite = false
 
-	if boundState then
-		if entry._scaleBound == boundState then return end
-	else
-		local currentSize = entry._appliedSize or limb.Size
-		local delta       = currentSize - targetSize
-		if delta:Dot(delta) <= SIZE_CHANGE_THRESHOLD_SQ then
-			return
-		end
+	local prevStep = entry._scaleStep
+	local nextStep = evalDynamicStep(entry, limbPos, localPos)
+	if nextStep == prevStep then return end
+
+	if (prevStep == nil or prevStep >= DYNAMIC_SCALE_STEPS)
+		and nextStep < DYNAMIC_SCALE_STEPS
+		and not entry._proxReswept
+		and hasGetconnections
+		and limbData._hooksV2Installed then
+		entry._proxReswept = true
+		sweepEntrySignals(entry, limb, "Size", true)
 	end
 
-	writeLimbSize(entry, limb, targetSize, boundState)
+	local targetSize, boundState = stepToSizeAndBound(entry, nextStep)
+	if not targetSize then return end
+
+	writeLimbSize(entry, limb, targetSize, boundState, nextStep)
 end
 
 function LimbExtender:_stepDynamicScale(dt)
 	if not self._running or self._destroyed then return end
 	local queue = self._scaleQueue
 	if self._cacheCount == 0 then
-		if #queue > 0 then
-			table_clear(queue)
-			self._scaleCursor = 1
-		end
+		self:_stopDynamicLoop()
 		return
 	end
 
@@ -1918,16 +2137,20 @@ function LimbExtender:_stepDynamicScale(dt)
 		localPos = self:_getLocalPosition()
 		if not localPos then return end
 
+		if self._CHAMS and self._chamsActive and type(self._CHAMS.stepBudget) == "function" then
+			pcall(self._CHAMS.stepBudget, localPos, false)
+		end
+
 		if self._cacheCount <= DYNAMIC_SLICE_SIZE then
 			local prevId = beginElevated()
-			for _, entry in pairs(self._playerCache) do
+			for _, entry in self._playerCache do
 				self:_updateSingleDynamicScale(entry, localPos)
 			end
 			endElevated(prevId)
 			return
 		end
 
-		for _, entry in pairs(self._playerCache) do
+		for _, entry in self._playerCache do
 			queue[#queue + 1] = entry
 		end
 		total = #queue
@@ -1990,6 +2213,7 @@ function LimbExtender:_buildESPConfig()
 		ShowDistance         = s.ESP_DISTANCE,
 		UseOffscreenPoint    = s.ESP_OFFSCREEN_POINT,
 		FilterLocalCharacter = s.ESP_FILTER_LOCAL,
+		AutoUntrackMissing   = false,
 		LOD = {
 			MaxDistance        = s.ESP_MAX_DISTANCE,
 			NearDistance       = s.ESP_NEAR_DISTANCE,
@@ -2030,7 +2254,7 @@ function LimbExtender:_buildManagerConfig()
 		ON_LIMB_LOST          = function(player, model, limb, fromDeath) self:_removeLimbs(player, model, limb, fromDeath) end,
 		ON_TARGET_REVIVED     = function(player, model) self:_onTargetRevived(player, model) end,
 	}
-	for key, meta in pairs(SCHEMA) do
+	for key, meta in SCHEMA do
 		if meta.manager then
 			cfg[meta.manager] = s[key]
 		end
@@ -2091,6 +2315,7 @@ function LimbExtender.new(userSettings)
 		_suppressOnLimbLost  = false,
 		_processingWork      = false,
 		_workScheduled       = false,
+		_lastDirtyFlush      = 0,
 		_gameScriptFetched   = false,
 		_fetchingGameScript  = false,
 		_runningCustomSetup  = false,
@@ -2208,7 +2433,7 @@ function LimbExtender:GetReferenceCharacter()
 	if self._sampleChar and self._sampleChar.Parent then
 		return self._sampleChar
 	end
-	for char in pairs(self._trackedTargets) do
+	for char in self._trackedTargets do
 		if char and char.Parent then
 			return char
 		end
@@ -2314,26 +2539,22 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 
 	if enabled then
 		local mult = s.DYNAMIC_SCALE_RANGE_MULT or 1.0
-		for _, entry in pairs(self._playerCache) do
+		for _, entry in self._playerCache do
 			recalcEntryDistFields(entry, mult)
 		end
-		if self._running then
-			self._dynamicInterval   = resolveUpdateInterval(s.DYNAMIC_SCALE_UPDATE_RATE)
-			self._nextDynamicUpdate = self._dynamicInterval
-			self._dynamicScaleConn  = RunService.Heartbeat:Connect(function(dt)
-				self:_stepDynamicScale(dt)
-			end)
-		end
+		self:_ensureDynamicLoop()
 	else
-		for _, entry in pairs(self._playerCache) do
+		for _, entry in self._playerCache do
 			local limb = entry.Limb
 			local base = entry.BaseTargetSize
 			if limb and limb.Parent and base then
-				writeLimbSize(entry, limb, base, "max")
+				writeLimbSize(entry, limb, base, "max", DYNAMIC_SCALE_STEPS)
 			end
 			entry._maxDistSq  = nil
 			entry._minDistSq  = nil
 			entry._rangeInvSq = nil
+			entry._scaleStep  = nil
+			entry._proxReswept = nil
 		end
 	end
 
@@ -2374,7 +2595,7 @@ function LimbExtender:Set(key, value)
 		if type(value) ~= "table" then return end
 		if type(s[key]) ~= "table" then s[key] = {} end
 		local changed = false
-		for k, v in pairs(value) do
+		for k, v in value do
 			if s[key][k] ~= v then
 				s[key][k] = v
 				changed = true
@@ -2398,7 +2619,7 @@ function LimbExtender:Set(key, value)
 		pcall(self._manager.Set, self._manager, meta.manager, s[key])
 		if key == "ALT_RESET_LIMB_ON_DEATH" and not s[key] and next(self._deadTargets) ~= nil then
 			local revived = {}
-			for char in pairs(self._deadTargets) do
+			for char in self._deadTargets do
 				revived[#revived + 1] = char
 			end
 			table_clear(self._deadTargets)
@@ -2418,7 +2639,7 @@ function LimbExtender:Set(key, value)
 			local mult = tonumber(value) or 1.0
 			s[key] = mult
 			if s.DYNAMIC_SCALE_ENABLED then
-				for _, entry in pairs(self._playerCache) do
+				for _, entry in self._playerCache do
 					recalcEntryDistFields(entry, mult)
 				end
 				self._nextDynamicUpdate = self._dynamicInterval
@@ -2428,6 +2649,11 @@ function LimbExtender:Set(key, value)
 		end
 		return
 	elseif kind == "esp" then
+		local directKey = ESP_DIRECT_KEY_MAP[key]
+		if directKey and self._ESP and s.ESP then
+			pcall(self._ESP.Set, self._ESP, directKey, s[key])
+			return
+		end
 		self._dirtyESP = true
 	elseif kind == "chams" then
 		self._dirtyCHAMS = true
