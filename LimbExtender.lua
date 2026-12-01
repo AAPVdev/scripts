@@ -1038,8 +1038,10 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	local activeSpoofRead    = spoofReadKeys
 	local activeSpoofWrite   = spoofWriteKeys
 
-	local function rawIndexHook(self, key)
+	local function rawIndexHook(...)
+		local key = (2, ...)
 		if limbData._active and not activeCleanPass[key] then
+			local self = (1, ...)
 			local data = activeLimbBlocked[self]
 			if data and not data._internalWrite and not checkcaller() then
 				local tag = activeSpoofRead[key]
@@ -1063,27 +1065,29 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 				end
 			end
 		end
-		return originalIndex(self, key)
+		return originalIndex(...)
 	end
 
-	local function rawNewIndexHook(self, key, value)
+	local function rawNewIndexHook(...)
+		local key = (2, ...)
 		if limbData._active and not activeCleanPass[key] then
+			local self = (1, ...)
 			local data = activeLimbBlocked[self]
 			if data and not data._internalWrite and not checkcaller() then
 				local clean = activeSpoofWrite[key] and key or normalizeSpoofKey(key)
 				if activeSpoofWrite[clean] then
 					local writeSpoof = limbData._writeSpoof
-					if writeSpoof and writeSpoof(self, data, clean, value) then
+					if writeSpoof and writeSpoof(self, data, clean, select(3, ...) then
 						return
 					end
 				end
 			end
 		end
-		return originalNewIndex(self, key, value)
+		return originalNewIndex(...)
 	end
 
-	local idxClosure     = wrapC(rawIndexHook)
-	local newIdxClosure  = wrapC(rawNewIndexHook)
+	local idxClosure     = rawIndexHook
+	local newIdxClosure  = rawNewIndexHook
 	local indexHooked    = false
 	local newIndexHooked = false
 
