@@ -3,30 +3,20 @@ local cloneref = type(cloneref) == "function" and cloneref or function(obj) retu
 local Players   = cloneref(game:GetService("Players"))
 local Workspace = cloneref(game:GetService("Workspace"))
 
-local table_clear  = table.clear
-local table_remove = table.remove
-local table_insert = table.insert
-local table_clone  = table.clone
-local task_spawn   = task.spawn
-local task_defer   = task.defer
-local task_wait    = task.wait
-local string_split = string.split
-local string_gsub  = string.gsub
-local string_match = string.match
-local math_max     = math.max
-local math_min     = math.min
-local os_clock     = os.clock
-
 local MAX_PENDING_NPC_WATCHES = 128
 local LIMB_REFRESH_SYNC_CAP   = 24
 local DESC_SCAN_SLICE         = 250
 
-local cachedLocalPlayer = Players.LocalPlayer
-local function getLocalPlayer()
-	if not cachedLocalPlayer then
-		cachedLocalPlayer = Players.LocalPlayer
-	end
-	return cachedLocalPlayer
+local localPlayer = Players.LocalPlayer
+if not localPlayer then
+	local conn
+	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end)
 end
 
 local DEAD_STATE = Enum.HumanoidStateType.Dead
@@ -76,7 +66,9 @@ function ConnectionManager.new()
 	return setmetatable({ _conns = {} }, ConnectionManager)
 end
 
-function ConnectionManager:_register(conn, label)
+function ConnectionManager:Connect(signal, fn, label)
+	if not signal or not fn then return nil end
+	local conn  = signal:Connect(fn)
 	local conns = self._conns
 	if label ~= nil then
 		local prev = conns[label]
@@ -87,12 +79,6 @@ function ConnectionManager:_register(conn, label)
 	else
 		conns[conn] = conn
 	end
-end
-
-function ConnectionManager:Connect(signal, fn, label)
-	if not signal or not fn then return nil end
-	local conn = signal:Connect(fn)
-	self:_register(conn, label)
 	return conn
 end
 
@@ -109,7 +95,7 @@ function ConnectionManager:DisconnectAll()
 	for _, conn in conns do
 		if conn.Connected then conn:Disconnect() end
 	end
-	table_clear(conns)
+	table.clear(conns)
 end
 
 function ConnectionManager:Destroy()
@@ -164,10 +150,10 @@ local FILTER_TABLE_KEYS = {
 
 local function normalizeDirectoryPath(path)
 	path = tostring(path or "")
-	path = string_gsub(path, "^%s+", "")
-	path = string_gsub(path, "%s+$", "")
-	path = string_gsub(path, "^game:GetService%(%s*['\"]([^'\"]+)['\"]%s*%)", "%1")
-	path = string_gsub(path, "^game%.", "")
+	path = string.gsub(path, "^%s+", "")
+	path = string.gsub(path, "%s+$", "")
+	path = string.gsub(path, "^game:GetService%(%s*['\"]([^'\"]+)['\"]%s*%)", "%1")
+	path = string.gsub(path, "^game%.", "")
 
 	if path:sub(1, 9):lower() == "workspace" then
 		local nextChar = path:sub(10, 10)
@@ -176,12 +162,12 @@ local function normalizeDirectoryPath(path)
 		end
 	end
 
-	path = string_gsub(path, ":%s*WaitForChild%(%s*['\"]([^'\"]+)['\"]%s*%)", ".%1")
-	path = string_gsub(path, ":%s*FindFirstChild%(%s*['\"]([^'\"]+)['\"]%s*%)", ".%1")
-	path = string_gsub(path, "%[%s*['\"]([^'\"]+)['\"]%s*%]", ".%1")
-	path = string_gsub(path, "%.+", ".")
-	path = string_gsub(path, "^%.", "")
-	path = string_gsub(path, "%.$", "")
+	path = string.gsub(path, ":%s*WaitForChild%(%s*['\"]([^'\"]+)['\"]%s*%)", ".%1")
+	path = string.gsub(path, ":%s*FindFirstChild%(%s*['\"]([^'\"]+)['\"]%s*%)", ".%1")
+	path = string.gsub(path, "%[%s*['\"]([^'\"]+)['\"]%s*%]", ".%1")
+	path = string.gsub(path, "%.+", ".")
+	path = string.gsub(path, "^%.", "")
+	path = string.gsub(path, "%.$", "")
 
 	return path
 end
@@ -223,13 +209,13 @@ local function areListsEqual(a, b)
 end
 
 local function mergeSettings(user)
-	local s = table_clone(DEFAULTS)
+	local s = table.clone(DEFAULTS)
 	if type(user) == "table" then
 		for k, v in user do
 			if k == "NPC_DIRECTORIES" then
 				s[k] = sanitizeDirectoryList(v)
 			elseif FILTER_TABLE_KEYS[k] and type(v) == "table" then
-				s[k] = table_clone(v)
+				s[k] = table.clone(v)
 			else
 				s[k] = v
 			end
@@ -239,7 +225,7 @@ local function mergeSettings(user)
 	if type(s.NPC_DIRECTORIES) ~= "table" then
 		s.NPC_DIRECTORIES = {}
 	elseif not (type(user) == "table" and type(user.NPC_DIRECTORIES) == "table") then
-		s.NPC_DIRECTORIES = table_clone(s.NPC_DIRECTORIES)
+		s.NPC_DIRECTORIES = table.clone(s.NPC_DIRECTORIES)
 	end
 
 	return s
@@ -320,7 +306,7 @@ local function splitNormalizedRoot(path)
 	local norm = normalizeDirectoryPath(path)
 	if norm == "" then return nil, nil, true end
 
-	local parts = string_split(norm, ".")
+	local parts = string.split(norm, ".")
 	if #parts == 0 then return nil, nil, true end
 
 	local rawHead = parts[1]
@@ -527,24 +513,6 @@ function StreamObserver:Destroy()
 	end
 end
 
-local function createStreamObserverSafe(model, label, onReady, onUnready, requireAnchor, assignFn)
-	local ok, observerOrErr = pcall(StreamObserver.new, model, onReady, onUnready, requireAnchor)
-	if ok then
-		assignFn(observerOrErr)
-	else
-		warn(("[Manager] Failed to create StreamObserver for %s: %s"):format(tostring(label), tostring(observerOrErr)))
-		task_defer(function()
-			if not assignFn(nil, true) then return end
-			local ok2, observerOrErr2 = pcall(StreamObserver.new, model, onReady, onUnready, requireAnchor)
-			if ok2 then
-				assignFn(observerOrErr2)
-			else
-				warn(("[Manager] Retry failed to create StreamObserver for %s: %s"):format(tostring(label), tostring(observerOrErr2)))
-			end
-		end)
-	end
-end
-
 local LimbObserver = {}
 LimbObserver.__index = LimbObserver
 
@@ -730,7 +698,7 @@ function LimbObserver:_start()
 
 		self._conns:Connect(model.ChildRemoved, function(child)
 			if not child:IsA("ForceField") then return end
-			self._ffCount = math_max(0, self._ffCount - 1)
+			self._ffCount = math.max(0, self._ffCount - 1)
 			self:_evaluateForceFieldState()
 		end, "ForceFieldWatcher")
 
@@ -795,8 +763,7 @@ function LimbObserver:_connectDeathSignal(humanoid)
 			end
 		end, "DeathHealth")
 	else
-		local okState, curState = pcall(humanoid.GetState, humanoid)
-		if okState and curState == DEAD_STATE then
+		if humanoid.GetState and humanoid:GetState() == DEAD_STATE then
 			self:_onCharacterDied(humanoid)
 			return
 		end
@@ -1015,13 +982,12 @@ function PlayerData:_ensureCharacterObserver()
 		self:_updateTrackedState()
 	end
 
-	createStreamObserverSafe(char, self.player.Name, onReady, onUnready, requireAnchor, function(obs, checkRetry)
-		if checkRetry then
-			return not self._destroyed and self._character == char and self._eligible and not self._characterObserver
-		end
+	local obs = StreamObserver.new(char, onReady, onUnready, requireAnchor)
+	if self._destroyed or self._character ~= char or not self._eligible then
+		obs:Destroy()
+	else
 		self._characterObserver = obs
-		return true
-	end)
+	end
 end
 
 function PlayerData:EvaluateFilter()
@@ -1183,13 +1149,12 @@ function NPCData:_setupObserver()
 		self:_updateTrackedState()
 	end
 
-	createStreamObserverSafe(model, "NPC " .. model.Name, onReady, onUnready, requireAnchor, function(obs, checkRetry)
-		if checkRetry then
-			return not self._destroyed and self._eligible and not self._observer
-		end
+	local obs = StreamObserver.new(model, onReady, onUnready, requireAnchor)
+	if self._destroyed or not self._eligible then
+		obs:Destroy()
+	else
 		self._observer = obs
-		return true
-	end)
+	end
 end
 
 function NPCData:_teardownObserver()
@@ -1334,11 +1299,11 @@ function Manager:_evaluatePlayerFilter(player)
 	end
 
 	if s.NAME_PATTERN then
-		local ok, matched = pcall(string_match, player.Name, s.NAME_PATTERN)
+		local ok, matched = pcall(string.match, player.Name, s.NAME_PATTERN)
 		if not ok or not matched then return false end
 	end
 	if s.DISPLAY_NAME_PATTERN then
-		local ok, matched = pcall(string_match, player.DisplayName, s.DISPLAY_NAME_PATTERN)
+		local ok, matched = pcall(string.match, player.DisplayName, s.DISPLAY_NAME_PATTERN)
 		if not ok or not matched then return false end
 	end
 	if s.PLAYER_FILTER then
@@ -1351,7 +1316,7 @@ function Manager:_evaluatePlayerFilter(player)
 		return true
 	end
 
-	local lp        = getLocalPlayer()
+	local lp        = localPlayer
 	local localTeam = lp and lp.Team or nil
 	local otherTeam = player.Team
 
@@ -1489,7 +1454,7 @@ end
 
 function Manager:_bindLocalPlayerSignals()
 	if self._destroyed then return end
-	local lp = getLocalPlayer()
+	local lp = localPlayer
 	if lp then
 		self._localConns:Disconnect("WaitLocalPlayer")
 
@@ -1527,7 +1492,7 @@ end
 
 function Manager:_bindLocalTeamSignal()
 	if not self._connections then return end
-	local lp = getLocalPlayer()
+	local lp = localPlayer
 	if not lp then return end
 	self._connections:Connect(lp:GetPropertyChangedSignal("Team"), function()
 		if not self._running or self._destroyed then return end
@@ -1550,7 +1515,7 @@ function Manager:SetLocalCharacter(model)
 
 	if model then
 		self:_unregisterNPC(model)
-		local lp = getLocalPlayer()
+		local lp = localPlayer
 		if lp and self._playerTable[lp] then
 			local pd = self._playerTable[lp]
 			self._playerTable[lp] = nil
@@ -1570,7 +1535,7 @@ function Manager:GetLocalCharacter()
 		end
 		self._customLocalChar = nil
 	end
-	local lp = getLocalPlayer()
+	local lp = localPlayer
 	local stdChar = lp and lp.Character or nil
 	return isLiveInstance(stdChar) and stdChar or nil
 end
@@ -1639,7 +1604,7 @@ function Manager:_onTargetRevived(player, model)
 end
 
 function Manager:_isIgnoredNPCAncestry(model, rootDir)
-	local localChar = self._customLocalChar or (getLocalPlayer() and getLocalPlayer().Character)
+	local localChar = self._customLocalChar or (localPlayer and localPlayer.Character)
 	if model == localChar then return true end
 	local cam     = Workspace.CurrentCamera
 	local terrain = Workspace.Terrain
@@ -1713,14 +1678,14 @@ function Manager:_ensurePendingSweep()
 	self._pendingSweepActive = true
 
 	local gen = self._generation
-	task_spawn(function()
+	task.spawn(function()
 		while self._running and self._npcConnsStarted and not self._destroyed and self._generation == gen do
-			task_wait(0.5)
+			task.wait(0.5)
 			if not (self._running and self._npcConnsStarted and not self._destroyed and self._generation == gen) then
 				break
 			end
 
-			local now       = os_clock()
+			local now       = os.clock()
 			local conns     = self._pendingWatchConns
 			local deadlines = self._pendingWatchDeadlines
 			local dirs      = self._pendingWatchDirs
@@ -1760,7 +1725,7 @@ function Manager:_watchForHumanoid(model, dir)
 
 	local gen = self._generation
 	self._pendingWatchCount            = self._pendingWatchCount + 1
-	self._pendingWatchDeadlines[model] = os_clock() + timeout
+	self._pendingWatchDeadlines[model] = os.clock() + timeout
 	if dir then
 		self._pendingWatchDirs[model] = dir
 	end
@@ -1797,9 +1762,9 @@ function Manager:_clearAllPendingNPCWatches()
 	for _, conn in self._pendingWatchConns do
 		if conn.Connected then conn:Disconnect() end
 	end
-	table_clear(self._pendingWatchConns)
-	table_clear(self._pendingWatchDeadlines)
-	table_clear(self._pendingWatchDirs)
+	table.clear(self._pendingWatchConns)
+	table.clear(self._pendingWatchDeadlines)
+	table.clear(self._pendingWatchDirs)
 	self._pendingWatchCount  = 0
 	self._pendingSweepActive = false
 end
@@ -1854,7 +1819,7 @@ function Manager:_bindStringDirectoryAsync(entry)
 	local token = {}
 	self._stringWatchTokens[entry] = token
 
-	task_spawn(function()
+	task.spawn(function()
 		while self._running and self._npcConnsStarted and not self._destroyed
 			and self._generation == gen and self._stringWatchTokens[entry] == token
 			and self:_hasStringDir(entry) do
@@ -1879,7 +1844,7 @@ function Manager:_bindStringDirectoryAsync(entry)
 				return
 			end
 
-			task_wait(1)
+			task.wait(1)
 		end
 	end)
 end
@@ -1918,7 +1883,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 	if useDescendants then
 		self._npcConnections:Connect(dir.DescendantAdded, function(desc)
 			if not desc:IsA("Model") or self:_isIgnoredNPCAncestry(desc, dir) then return end
-			task_defer(function()
+			task.defer(function()
 				if self._running and self._npcConnsStarted
 					and not self._destroyed
 					and self._generation == gen
@@ -1935,7 +1900,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 			self:_unregisterNPC(desc)
 		end, uid .. "_DescendantRemoving")
 
-		task_spawn(function()
+		task.spawn(function()
 			local stack   = { dir }
 			local top     = 1
 			local budget  = 0
@@ -1985,7 +1950,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 
 					if budget >= DESC_SCAN_SLICE and top > 0 then
 						budget = 0
-						task_wait()
+						task.wait()
 					end
 				end
 			end
@@ -1993,7 +1958,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 	else
 		self._npcConnections:Connect(dir.ChildAdded, function(desc)
 			if not desc:IsA("Model") then return end
-			task_defer(function()
+			task.defer(function()
 				if self._running and self._npcConnsStarted
 					and not self._destroyed
 					and self._generation == gen
@@ -2018,7 +1983,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 		end
 
 		if #candidates > 0 then
-			task_spawn(function()
+			task.spawn(function()
 				local BUDGET_LIMIT = 400
 				local budget       = 0
 				local count        = #candidates
@@ -2037,7 +2002,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 
 					if budget >= BUDGET_LIMIT and i < count then
 						budget = 0
-						task_wait()
+						task.wait()
 					end
 				end
 			end)
@@ -2154,8 +2119,8 @@ function Manager:_refreshAllLimbObservers()
 
 	if not deferredPD and not deferredND then return end
 
-	task_spawn(function()
-		task_wait()
+	task.spawn(function()
+		task.wait()
 		local slice = 0
 		if deferredPD then
 			for i = 1, #deferredPD do
@@ -2166,7 +2131,7 @@ function Manager:_refreshAllLimbObservers()
 					slice = slice + 1
 					if slice >= LIMB_REFRESH_SYNC_CAP then
 						slice = 0
-						task_wait()
+						task.wait()
 					end
 				end
 			end
@@ -2180,7 +2145,7 @@ function Manager:_refreshAllLimbObservers()
 					slice = slice + 1
 					if slice >= LIMB_REFRESH_SYNC_CAP then
 						slice = 0
-						task_wait()
+						task.wait()
 					end
 				end
 			end
@@ -2257,7 +2222,7 @@ end
 
 function Manager:_applyStoredCustomCharacters()
 	if not self._running or not self._settings.PLAYER_ENABLED then return end
-	local lp = getLocalPlayer()
+	local lp = localPlayer
 	for player, model in self._customPlayerChars do
 		if not isLiveInstance(player) or not isLiveInstance(model) then
 			self._customPlayerChars[player] = nil
@@ -2314,7 +2279,7 @@ function Manager:_rescanPlayers()
 
 	local changed  = false
 	local isCustom = self._settings.CUSTOM_CHARACTER_SYSTEM
-	local lp       = getLocalPlayer()
+	local lp       = localPlayer
 	local snapshot = Players:GetPlayers()
 
 	for i = 1, #snapshot do
@@ -2356,7 +2321,7 @@ function Manager:_startPlayerTracking()
 
 	self._connections:Connect(Players.PlayerAdded, function(p)
 		if self._destroyed or not self._running or not self._playerConnsStarted then return end
-		if p ~= getLocalPlayer() and not self._playerTable[p] then
+		if p ~= localPlayer and not self._playerTable[p] then
 			local isCustom = self._settings.CUSTOM_CHARACTER_SYSTEM
 			local initChar = isCustom and self._customPlayerChars[p] or p.Character
 			if initChar and not isLiveInstance(initChar) then initChar = nil end
@@ -2377,7 +2342,7 @@ function Manager:_startPlayerTracking()
 
 	local snapshot = Players:GetPlayers()
 	local isCustom = self._settings.CUSTOM_CHARACTER_SYSTEM
-	local lp       = getLocalPlayer()
+	local lp       = localPlayer
 
 	for i = 1, #snapshot do
 		if not self._running or self._destroyed or not self._playerConnsStarted then return end
@@ -2393,10 +2358,10 @@ function Manager:_startPlayerTracking()
 		self:_applyStoredCustomCharacters()
 	end
 
-	task_spawn(function()
+	task.spawn(function()
 		local stableCount = 0
 		for _attempt = 1, 5 do
-			task_wait(2)
+			task.wait(2)
 			if self._destroyed or not self._running or not self._playerConnsStarted
 				or self._playerGeneration ~= pgen then
 				return
@@ -2449,7 +2414,7 @@ function Manager:_stopPlayerTracking()
 	for _, pd in self._playerTable do
 		toDestroy[#toDestroy + 1] = pd
 	end
-	table_clear(self._playerTable)
+	table.clear(self._playerTable)
 
 	for i = 1, #toDestroy do
 		toDestroy[i]:Destroy()
@@ -2473,12 +2438,12 @@ function Manager:_stopNPCTracking()
 	for _, data in self._npcSet do
 		if data then npcDataList[#npcDataList + 1] = data end
 	end
-	table_clear(self._npcSet)
-	table_clear(self._dirUidMap)
-	table_clear(self._dirRefCount)
-	table_clear(self._stringDirMap)
-	table_clear(self._stringWatchTokens)
-	table_clear(self._npcDirOwners)
+	table.clear(self._npcSet)
+	table.clear(self._dirUidMap)
+	table.clear(self._dirRefCount)
+	table.clear(self._stringDirMap)
+	table.clear(self._stringWatchTokens)
+	table.clear(self._npcDirOwners)
 
 	for i = 1, #npcDataList do
 		npcDataList[i]:Destroy()
@@ -2548,7 +2513,7 @@ function Manager:AddDirectory(dir)
 		if dirs[i] == dir then return end
 	end
 
-	table_insert(dirs, dir)
+	table.insert(dirs, dir)
 
 	if self._running and self._settings.NPC_ENABLED and self._npcConnsStarted then
 		if self._usingFallbackWorkspace then
@@ -2571,7 +2536,7 @@ function Manager:RemoveDirectory(dir)
 
 	for i = 1, #dirs do
 		if dirs[i] == dir then
-			table_remove(dirs, i)
+			table.remove(dirs, i)
 
 			if type(dir) == "string" then
 				self._stringWatchTokens[dir] = nil
@@ -2603,7 +2568,7 @@ end
 function Manager:GetDirectories()
 	local dirs = self._settings.NPC_DIRECTORIES
 	if type(dirs) ~= "table" then return {} end
-	return table_clone(dirs)
+	return table.clone(dirs)
 end
 
 function Manager:Set(key, value)
@@ -2614,7 +2579,7 @@ function Manager:Set(key, value)
 		if areListsEqual(self._settings[key], cleanDirs) then return end
 		self._settings[key] = cleanDirs
 	elseif FILTER_TABLE_KEYS[key] then
-		local nextList = type(value) == "table" and table_clone(value) or nil
+		local nextList = type(value) == "table" and table.clone(value) or nil
 		if areListsEqual(self._settings[key], nextList) then return end
 		self._settings[key] = nextList
 	else
@@ -2741,7 +2706,7 @@ end
 function Manager:Get(key)
 	local val = self._settings[key]
 	if FILTER_TABLE_KEYS[key] and type(val) == "table" then
-		return table_clone(val)
+		return table.clone(val)
 	end
 	return val
 end
@@ -2750,7 +2715,7 @@ function Manager:RegisterPlayerCharacter(player, model)
 	if self._destroyed then return end
 	if not player or not model or typeof(model) ~= "Instance" or not model:IsA("Model") then return end
 
-	if player == getLocalPlayer() then
+	if player == localPlayer then
 		self:SetLocalCharacter(model)
 		return
 	end
@@ -2792,8 +2757,8 @@ function Manager:Destroy()
 	self._destroyed = true
 
 	self._localConns:Destroy()
-	table_clear(self._customPlayerChars)
-	table_clear(self._customCharToPlayer)
+	table.clear(self._customPlayerChars)
+	table.clear(self._customCharToPlayer)
 	self._customLocalChar    = nil
 	self._sampleChar         = nil
 	self._lastEmittedRefChar = nil
