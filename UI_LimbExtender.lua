@@ -7,20 +7,6 @@ local uiLE = globalEnv.uiLE
 if uiLE.loading then return end
 uiLE.loading = true
 
-local table_clear  = table.clear
-local table_clone  = table.clone
-local table_insert = table.insert
-local table_remove = table.remove
-local table_sort   = table.sort
-local table_concat = table.concat
-local table_find   = table.find
-local task_spawn   = task.spawn
-local task_defer   = task.defer
-local task_wait    = task.wait
-local math_clamp   = math.clamp
-local math_random  = math.random
-local math_huge    = math.huge
-
 local function clearDropdownRefs()
 	uiLE.targetLimbDropdown       = nil
 	uiLE.whitelistTeamsDropdown   = nil
@@ -40,9 +26,9 @@ local function destroyActiveUI()
 	local w = oldActive.Window
 	local v = oldActive.version
 	if v == 1 and oldLib then
-		pcall(function() oldLib:Destroy() end)
+		pcall(oldLib.Destroy, oldLib)
 	elseif v == 2 and w then
-		pcall(function() w:Unload() end)
+		pcall(w.Unload, w)
 	end
 end
 
@@ -52,12 +38,16 @@ local okBoot, bootErr = pcall(function()
 	local HttpService      = cloneref(game:GetService("HttpService"))
 	local TeamsService     = cloneref(game:GetService("Teams"))
 
-	local cachedLocalPlayer = Players.LocalPlayer
-	local function getLocalPlayer()
-		if not cachedLocalPlayer then
-			cachedLocalPlayer = Players.LocalPlayer
-		end
-		return cachedLocalPlayer
+	local localPlayer = Players.LocalPlayer
+	if not localPlayer then
+		local conn
+		conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+			localPlayer = Players.LocalPlayer
+			if localPlayer and conn then
+				conn:Disconnect()
+				conn = nil
+			end
+		end)
 	end
 
 	local CONFIG_FILE = "AXIOS_Config.json"
@@ -194,11 +184,11 @@ local okBoot, bootErr = pcall(function()
 
 		local function spawnFetch(fn)
 			pending = pending + 1
-			task_spawn(function()
+			task.spawn(function()
 				pcall(fn)
 				pending = pending - 1
 				if pending == 0 and yielded and caller then
-					task_spawn(caller)
+					task.spawn(caller)
 				end
 			end)
 		end
@@ -237,14 +227,14 @@ local okBoot, bootErr = pcall(function()
 	if not uiLE.le then return end
 
 	if type(uiLE._cleanupScanners) == "function" then
-		pcall(uiLE._cleanupScanners)
+		uiLE._cleanupScanners()
 		uiLE._cleanupScanners = nil
 	end
 
 	destroyActiveUI()
 
 	if uiLE.gcontroller then
-		pcall(function() uiLE.gcontroller:Destroy() end)
+		pcall(uiLE.gcontroller.Destroy, uiLE.gcontroller)
 		uiLE.gcontroller = nil
 	end
 
@@ -276,16 +266,13 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	local function setLodFlag(key, field, value)
-		local t = ctrl:Get(key)
-		if type(t) ~= "table" then t = {} end
-		t[field] = value
-		ctrl:Set(key, t)
+		ctrl:Set(key, { [field] = value })
 	end
 
 	local function safeRefreshDropdown(dropdown, list, fallbackItem)
 		if not dropdown then return end
 		local opts = (#list > 0) and list or { fallbackItem }
-		pcall(function() dropdown:Refresh(opts) end)
+		pcall(dropdown.Refresh, dropdown, opts)
 	end
 
 	local function mergeSavedStringsIntoOptions(baseList, listA, listB, placeholder)
@@ -322,7 +309,7 @@ local okBoot, bootErr = pcall(function()
 			if type(sel[1]) == "string" then
 				return sel[1]
 			elseif type(firstVal) == "boolean" then
-				for k, v in pairs(sel) do
+				for k, v in sel do
 					if v and type(k) == "string" then return k end
 				end
 				return nil
@@ -344,7 +331,7 @@ local okBoot, bootErr = pcall(function()
 					end
 				end
 			else
-				for k, v in pairs(sel) do
+				for k, v in sel do
 					if v and type(k) == "string" and k ~= placeholder then
 						out[#out + 1] = k
 					end
@@ -398,8 +385,8 @@ local okBoot, bootErr = pcall(function()
 				return index
 			end
 		end
-		limbPriorityCache[name] = math_huge
-		return math_huge
+		limbPriorityCache[name] = math.huge
+		return math.huge
 	end
 
 	local function limbComparator(a, b)
@@ -413,12 +400,6 @@ local okBoot, bootErr = pcall(function()
 		return getLowerCached(a) < getLowerCached(b)
 	end
 
-	local function isValidLimbPart(desc)
-		return desc:IsA("BasePart")
-			and not desc:FindFirstAncestorWhichIsA("Accoutrement")
-			and not desc:FindFirstAncestorWhichIsA("Tool")
-	end
-
 	local function insertLimbName(name)
 		if not name or scannedLimbSet[name] then return false end
 		scannedLimbSet[name] = true
@@ -428,11 +409,11 @@ local okBoot, bootErr = pcall(function()
 
 	local function refreshLimbDropdownNow()
 		limbRefreshQueued = false
-		table_sort(scannedLimbs, limbComparator)
+		table.sort(scannedLimbs, limbComparator)
 		local currentTarget = ctrl:Get("TARGET_LIMB")
 		if type(currentTarget) == "string" and currentTarget ~= "" and not scannedLimbSet[currentTarget] then
-			local withCurrent = table_clone(scannedLimbs)
-			table_insert(withCurrent, 1, currentTarget)
+			local withCurrent = table.clone(scannedLimbs)
+			table.insert(withCurrent, 1, currentTarget)
 			safeRefreshDropdown(uiLE.targetLimbDropdown, withCurrent, currentTarget)
 			return
 		end
@@ -442,7 +423,7 @@ local okBoot, bootErr = pcall(function()
 	local function scheduleLimbDropdownRefresh()
 		if limbRefreshQueued then return end
 		limbRefreshQueued = true
-		task_defer(refreshLimbDropdownNow)
+		task.defer(refreshLimbDropdownNow)
 	end
 
 	local function registerLimb(name)
@@ -451,10 +432,16 @@ local okBoot, bootErr = pcall(function()
 		end
 	end
 
-	local function getPartPath(part, character)
-		local path   = part.Name
+	local function resolveValidLimbPath(part, character)
 		local parent = part.Parent
+		if parent == character then
+			return part.Name
+		end
+		local path = part.Name
 		while parent and parent ~= character do
+			if parent:IsA("Accoutrement") or parent:IsA("Tool") then
+				return nil
+			end
 			path   = parent.Name .. "." .. path
 			parent = parent.Parent
 		end
@@ -477,20 +464,45 @@ local okBoot, bootErr = pcall(function()
 		lastScannedChar = character
 		if not character then return end
 
-		table_clear(scannedLimbs)
-		table_clear(scannedLimbSet)
-		local descs = character:GetDescendants()
-		for i = 1, #descs do
-			local desc = descs[i]
-			if isValidLimbPart(desc) then
-				insertLimbName(getPartPath(desc, character))
+		table.clear(scannedLimbs)
+		table.clear(scannedLimbSet)
+
+		local nodeStack   = { character }
+		local prefixStack = { "" }
+		local top         = 1
+
+		while top > 0 do
+			local node   = nodeStack[top]
+			local prefix = prefixStack[top]
+			nodeStack[top]   = nil
+			prefixStack[top] = nil
+			top              = top - 1
+
+			local children = node:GetChildren()
+			for i = 1, #children do
+				local child = children[i]
+				if not child:IsA("Accoutrement") and not child:IsA("Tool") then
+					local fullPath = prefix == "" and child.Name or (prefix .. "." .. child.Name)
+					if child:IsA("BasePart") then
+						insertLimbName(fullPath)
+					end
+					if child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") then
+						top              = top + 1
+						nodeStack[top]   = child
+						prefixStack[top] = fullPath
+					end
+				end
 			end
 		end
+
 		refreshLimbDropdownNow()
 
 		charDescConn = character.DescendantAdded:Connect(function(desc)
-			if character.Parent and isValidLimbPart(desc) then
-				registerLimb(getPartPath(desc, character))
+			if not character.Parent or not desc:IsA("BasePart") then return end
+			if desc.Parent == character and scannedLimbSet[desc.Name] then return end
+			local path = resolveValidLimbPath(desc, character)
+			if path then
+				registerLimb(path)
 			end
 		end)
 	end
@@ -508,7 +520,7 @@ local okBoot, bootErr = pcall(function()
 				scanCharacter(current)
 			end
 		else
-			local lp = getLocalPlayer()
+			local lp = localPlayer
 			if lp then
 				charAddedConn = lp.CharacterAdded:Connect(scanCharacter)
 				if lp.Character then
@@ -524,7 +536,7 @@ local okBoot, bootErr = pcall(function()
 
 	local function refreshTeamDropdownsNow()
 		teamRefreshQueued = false
-		table_sort(scannedTeams, ciComparator)
+		table.sort(scannedTeams, ciComparator)
 		safeRefreshDropdown(uiLE.whitelistTeamsDropdown, scannedTeams, NO_TEAMS_PLACEHOLDER)
 		safeRefreshDropdown(uiLE.blacklistTeamsDropdown, scannedTeams, NO_TEAMS_PLACEHOLDER)
 	end
@@ -532,7 +544,7 @@ local okBoot, bootErr = pcall(function()
 	local function scheduleTeamDropdownRefresh()
 		if teamRefreshQueued then return end
 		teamRefreshQueued = true
-		task_defer(refreshTeamDropdownsNow)
+		task.defer(refreshTeamDropdownsNow)
 	end
 
 	local function registerTeam(name)
@@ -545,16 +557,16 @@ local okBoot, bootErr = pcall(function()
 	local function unregisterTeam(name)
 		if not name or not scannedTeamSet[name] then return end
 		scannedTeamSet[name] = nil
-		local idx = table_find(scannedTeams, name)
+		local idx = table.find(scannedTeams, name)
 		if idx then
-			table_remove(scannedTeams, idx)
+			table.remove(scannedTeams, idx)
 			scheduleTeamDropdownRefresh()
 		end
 	end
 
 	local function scanTeams()
-		table_clear(scannedTeams)
-		table_clear(scannedTeamSet)
+		table.clear(scannedTeams)
+		table.clear(scannedTeamSet)
 		local children = TeamsService:GetChildren()
 		for i = 1, #children do
 			local team = children[i]
@@ -586,7 +598,7 @@ local okBoot, bootErr = pcall(function()
 
 	local function refreshPlayerDropdownsNow()
 		playerRefreshQueued = false
-		table_sort(scannedPlayers, ciComparator)
+		table.sort(scannedPlayers, ciComparator)
 		safeRefreshDropdown(uiLE.whitelistPlayersDropdown, scannedPlayers, NO_PLAYERS_PLACEHOLDER)
 		safeRefreshDropdown(uiLE.blacklistPlayersDropdown, scannedPlayers, NO_PLAYERS_PLACEHOLDER)
 	end
@@ -594,7 +606,7 @@ local okBoot, bootErr = pcall(function()
 	local function schedulePlayerDropdownRefresh()
 		if playerRefreshQueued then return end
 		playerRefreshQueued = true
-		task_defer(refreshPlayerDropdownsNow)
+		task.defer(refreshPlayerDropdownsNow)
 	end
 
 	local function registerPlayer(player)
@@ -613,18 +625,18 @@ local okBoot, bootErr = pcall(function()
 		if not nameToUserId[name] then return end
 		nameToUserId[name]          = nil
 		userIdToName[player.UserId] = nil
-		local idx = table_find(scannedPlayers, name)
+		local idx = table.find(scannedPlayers, name)
 		if idx then
-			table_remove(scannedPlayers, idx)
+			table.remove(scannedPlayers, idx)
 			schedulePlayerDropdownRefresh()
 		end
 	end
 
 	local function scanPlayers()
-		table_clear(scannedPlayers)
-		table_clear(nameToUserId)
-		table_clear(userIdToName)
-		local lp   = getLocalPlayer()
+		table.clear(scannedPlayers)
+		table.clear(nameToUserId)
+		table.clear(userIdToName)
+		local lp   = localPlayer
 		local list = Players:GetPlayers()
 		for i = 1, #list do
 			local player = list[i]
@@ -646,7 +658,7 @@ local okBoot, bootErr = pcall(function()
 		if playerRemovingConn then playerRemovingConn:Disconnect(); playerRemovingConn = nil end
 		scanPlayers()
 		playerAddedConn = Players.PlayerAdded:Connect(function(player)
-			if player ~= getLocalPlayer() then
+			if player ~= localPlayer then
 				registerPlayer(player)
 			end
 		end)
@@ -667,12 +679,12 @@ local okBoot, bootErr = pcall(function()
 
 	local function unloadAll()
 		if type(uiLE._cleanupScanners) == "function" then
-			pcall(uiLE._cleanupScanners)
+			uiLE._cleanupScanners()
 			uiLE._cleanupScanners = nil
 		end
 		destroyActiveUI()
 		if uiLE.gcontroller then
-			pcall(function() uiLE.gcontroller:Destroy() end)
+			pcall(uiLE.gcontroller.Destroy, uiLE.gcontroller)
 			uiLE.gcontroller = nil
 		end
 	end
@@ -711,7 +723,7 @@ local okBoot, bootErr = pcall(function()
 					for i = 1, #items do
 						parts[i] = BULLET .. items[i]
 					end
-					desc = table_concat(parts, "\n")
+					desc = table.concat(parts, "\n")
 				end
 				boxes[#boxes + 1] = { title = sec.title, description = desc }
 			end
@@ -722,7 +734,7 @@ local okBoot, bootErr = pcall(function()
 			if not window or not entry then return end
 			local content = nil
 			if entry.highlights and #entry.highlights > 0 then
-				content = "Highlights:\n" .. BULLET .. table_concat(entry.highlights, "\n" .. BULLET)
+				content = "Highlights:\n" .. BULLET .. table.concat(entry.highlights, "\n" .. BULLET)
 			end
 			local popup = {
 				title       = entry.version or "Changelog",
@@ -764,7 +776,7 @@ local okBoot, bootErr = pcall(function()
 										lines[#lines + 1] = ""
 									end
 								end
-								setclipboard(table_concat(lines, "\n"))
+								setclipboard(table.concat(lines, "\n"))
 							end
 						end,
 					},
@@ -796,12 +808,12 @@ local okBoot, bootErr = pcall(function()
 		end
 
 		M.add = function(entry)
-			table_insert(changelogs, 1, entry or {})
+			table.insert(changelogs, 1, entry or {})
 			tabHandle = nil
 		end
 
 		M.reset = function()
-			table_clear(changelogs)
+			table.clear(changelogs)
 			tabHandle = nil
 		end
 
@@ -862,8 +874,8 @@ local okBoot, bootErr = pcall(function()
 					if entryToShow.notify ~= nil then shouldNotify = entryToShow.notify end
 					if shouldNotify then
 						pcall(window.Toast, window, { title = "New update: " .. (entryToShow.version or latest), subtitle = (entryToShow.date or "") })
-						task_spawn(function()
-							task_wait(0.18)
+						task.spawn(function()
+							task.wait(0.18)
 							showPopup(window, entryToShow)
 						end)
 					else
@@ -949,7 +961,7 @@ local okBoot, bootErr = pcall(function()
 					Name                   = "AXIOS",
 					ScriptID               = "sid_k2rgzy25rkgy",
 					LoadingTitle           = "AXIOS",
-					LoadingSubtitle        = LOADING_SUBTITLES[math_random(#LOADING_SUBTITLES)],
+					LoadingSubtitle        = LOADING_SUBTITLES[math.random(#LOADING_SUBTITLES)],
 					Theme                  = "Default",
 					DisableRayfieldPrompts = true,
 					ConfigurationSaving    = {
@@ -961,7 +973,7 @@ local okBoot, bootErr = pcall(function()
 			else
 				Window = Rayfield:CreateWindow({
 					name          = "AXIOS",
-					subtitle      = LOADING_SUBTITLES[math_random(#LOADING_SUBTITLES)],
+					subtitle      = LOADING_SUBTITLES[math.random(#LOADING_SUBTITLES)],
 					theme         = "default",
 					configuration = {
 						autoSave     = true,
@@ -1232,9 +1244,9 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.Targeting, "Limb Focus")
 			local currentTargetLimb = ctrl:Get("TARGET_LIMB") or "Head"
-			local existingLimbs     = #scannedLimbs > 0 and table_clone(scannedLimbs) or { currentTargetLimb }
+			local existingLimbs     = #scannedLimbs > 0 and table.clone(scannedLimbs) or { currentTargetLimb }
 			if not scannedLimbSet[currentTargetLimb] and existingLimbs[1] ~= currentTargetLimb then
-				table_insert(existingLimbs, 1, currentTargetLimb)
+				table.insert(existingLimbs, 1, currentTargetLimb)
 			end
 			local targetLimbDropdown = createDropdown(Tabs.Targeting, "Target Limb", "TARGET_LIMB",
 				existingLimbs, currentTargetLimb, false, function(selected)
@@ -1308,6 +1320,7 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.Appearance, "Limb Properties")
 			createToggle(Tabs.Appearance, "Limb Collisions", "LIMB_CAN_COLLIDE", false)
+			createToggle(Tabs.Appearance, "Limb CanTouch", "LIMB_CAN_TOUCH", false)
 			createSlider(Tabs.Appearance, "Limb Transparency", "LIMB_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.7)
 			createSlider(Tabs.Appearance, "Limb Size", "LIMB_SIZE", { 1, 30 }, 0.5, "", 15)
 
@@ -1338,7 +1351,7 @@ local okBoot, bootErr = pcall(function()
 							ctrl:Set("CHAMS_FILL_COLOR", color)
 						end
 						if type(alpha) == "number" then
-							ctrl:Set("CHAMS_FILL_TRANSPARENCY", math_clamp(1 - alpha, 0, 1))
+							ctrl:Set("CHAMS_FILL_TRANSPARENCY", math.clamp(1 - alpha, 0, 1))
 						end
 					end,
 				})
@@ -1353,7 +1366,7 @@ local okBoot, bootErr = pcall(function()
 							ctrl:Set("CHAMS_OUTLINE_COLOR", color)
 						end
 						if type(alpha) == "number" then
-							ctrl:Set("CHAMS_OUTLINE_TRANSPARENCY", math_clamp(1 - alpha, 0, 1))
+							ctrl:Set("CHAMS_OUTLINE_TRANSPARENCY", math.clamp(1 - alpha, 0, 1))
 						end
 					end,
 				})
@@ -1381,7 +1394,7 @@ local okBoot, bootErr = pcall(function()
 
 				local tracerOrigins = { "Bottom", "Center", "Mouse", "Top" }
 				local savedOrigin   = ctrl:Get("ESP_TRACER_ORIGIN")
-				local defaultOrigin = (type(savedOrigin) == "string" and table_find(tracerOrigins, savedOrigin)) and savedOrigin or "Bottom"
+				local defaultOrigin = (type(savedOrigin) == "string" and table.find(tracerOrigins, savedOrigin)) and savedOrigin or "Bottom"
 				createDropdown(Tabs.ESP, "Tracer Origin", "ESP_TRACER_ORIGIN", tracerOrigins, defaultOrigin, false, function(selected)
 					if type(selected) == "string" and selected ~= "" then
 						ctrl:Set("ESP_TRACER_ORIGIN", selected)
