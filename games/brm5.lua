@@ -6,19 +6,16 @@ local cloneref = type(cloneref) == "function" and cloneref or function(obj) retu
 local Players   = cloneref(game:GetService("Players"))
 local Workspace = cloneref(game:GetService("Workspace"))
 
-local table_clear = table.clear
-local task_spawn  = task.spawn
-local task_defer  = task.defer
-local task_delay  = task.delay
-local task_wait   = task.wait
-local os_clock    = os.clock
-
-local cachedLocalPlayer = Players.LocalPlayer
-local function getLocalPlayer()
-	if not cachedLocalPlayer then
-		cachedLocalPlayer = Players.LocalPlayer
-	end
-	return cachedLocalPlayer
+local localPlayer = Players.LocalPlayer
+if not localPlayer then
+	local conn
+	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end)
 end
 
 if type(getnilinstances) ~= "function" then return end
@@ -44,7 +41,7 @@ local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentit
 	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
 	or nil
 local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
-	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.get_thread_identity)
+	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
 	or nil
 
 local prevIdentity = nil
@@ -91,7 +88,7 @@ local function disconnectList(list)
 			conn:Disconnect()
 		end
 	end
-	table_clear(list)
+	table.clear(list)
 end
 
 local function isValidPlayer(player)
@@ -113,7 +110,7 @@ local function isValidActorModel(model)
 end
 
 local function refreshActorCharMap()
-	table_clear(actorCharToOwner)
+	table.clear(actorCharToOwner)
 	local actors = ReplicatorService.Actors
 	if type(actors) == "table" then
 		for _, actor in actors do
@@ -124,7 +121,7 @@ local function refreshActorCharMap()
 			end
 		end
 	end
-	lastActorMapSync = os_clock()
+	lastActorMapSync = os.clock()
 end
 
 local function unregisterStaleModel(model, player)
@@ -142,7 +139,7 @@ local function unregisterStaleModel(model, player)
 		playerModels[player] = nil
 	end
 	if extender._destroyed then return end
-	if player == getLocalPlayer() then
+	if player == localPlayer then
 		if extender:GetLocalCharacter() == model then
 			extender:SetLocalCharacter(nil)
 		end
@@ -165,7 +162,7 @@ local function customGetPlayer(model)
 		return mapped
 	end
 
-	if os_clock() - lastActorMapSync >= ACTOR_MAP_SYNC_MIN then
+	if os.clock() - lastActorMapSync >= ACTOR_MAP_SYNC_MIN then
 		refreshActorCharMap()
 		mapped = actorCharToOwner[model]
 		if mapped and isValidPlayer(mapped) then
@@ -197,7 +194,7 @@ local function applyModelOwner(model, player)
 	if registeredOwners[model] == player then return end
 	registeredOwners[model] = player
 
-	if player == getLocalPlayer() then
+	if player == localPlayer then
 		extender:SetLocalCharacter(model)
 	else
 		if not extender:GetReferenceCharacter() then
@@ -211,8 +208,8 @@ local function reconcileActors()
 	if extender._destroyed then return end
 	local actors       = ReplicatorService.Actors
 	local activeModels = scratchActiveModels
-	table_clear(activeModels)
-	table_clear(actorCharToOwner)
+	table.clear(activeModels)
+	table.clear(actorCharToOwner)
 
 	if type(actors) == "table" then
 		for _, actor in actors do
@@ -232,7 +229,7 @@ local function reconcileActors()
 			end
 		end
 	end
-	lastActorMapSync = os_clock()
+	lastActorMapSync = os.clock()
 
 	local staleCount = 0
 	for model, owner in registeredOwners do
@@ -243,14 +240,14 @@ local function reconcileActors()
 		end
 	end
 
-	table_clear(activeModels)
+	table.clear(activeModels)
 
 	if staleCount > 0 then
 		for i = 1, staleCount do
 			unregisterStaleModel(scratchStaleModels[i], scratchStaleOwners[i])
 		end
-		table_clear(scratchStaleModels)
-		table_clear(scratchStaleOwners)
+		table.clear(scratchStaleModels)
+		table.clear(scratchStaleOwners)
 	end
 end
 
@@ -263,13 +260,13 @@ local function handleModelAdded(model)
 		return
 	end
 
-	task_defer(function()
+	task.defer(function()
 		if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
 		local retryPlayer = customGetPlayer(model)
 		if retryPlayer then
 			applyModelOwner(model, retryPlayer)
-		elseif task_delay then
-			task_delay(ACTOR_RETRY_DELAY, function()
+		elseif task.delay then
+			task.delay(ACTOR_RETRY_DELAY, function()
 				if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
 				local delayedPlayer = customGetPlayer(model)
 				if delayedPlayer then
@@ -291,7 +288,7 @@ local function handleModelRemoved(child)
 	end
 
 	if extender._destroyed then return end
-	if player == getLocalPlayer() then
+	if player == localPlayer then
 		if extender:GetLocalCharacter() == child then
 			extender:SetLocalCharacter(nil)
 		end
@@ -329,9 +326,9 @@ local function startPolling()
 	if pollToken then return end
 	local token = {}
 	pollToken = token
-	task_spawn(function()
+	task.spawn(function()
 		while pollToken == token and not extender._destroyed do
-			task_wait(POLL_INTERVAL)
+			task.wait(POLL_INTERVAL)
 			if pollToken ~= token or extender._destroyed then break end
 
 			local active = WorldService.ActiveWorld
@@ -347,13 +344,13 @@ end
 local function cleanup()
 	pollToken = nil
 	disconnectList(worldConns)
-	table_clear(registeredOwners)
-	table_clear(ownerCache)
-	table_clear(actorCharToOwner)
-	table_clear(playerModels)
-	table_clear(scratchActiveModels)
-	table_clear(scratchStaleModels)
-	table_clear(scratchStaleOwners)
+	table.clear(registeredOwners)
+	table.clear(ownerCache)
+	table.clear(actorCharToOwner)
+	table.clear(playerModels)
+	table.clear(scratchActiveModels)
+	table.clear(scratchStaleModels)
+	table.clear(scratchStaleOwners)
 	boundWorld       = nil
 	lastActorMapSync = -1
 end
