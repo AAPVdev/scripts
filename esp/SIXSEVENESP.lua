@@ -6,37 +6,37 @@ local RunService       = cloneref(game:GetService("RunService"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local Workspace        = cloneref(game:GetService("Workspace"))
 
-local math_abs       = math.abs
-local math_clamp     = math.clamp
-local math_sqrt      = math.sqrt
-local math_min       = math.min
-local math_max       = math.max
-local math_huge      = math.huge
-local math_random    = math.random
-local math_tan       = math.tan
-local math_rad       = math.rad
-local string_format  = string.format
-local table_clear    = table.clear
-local table_clone    = table.clone
-local Vector2_new    = Vector2.new
-local Vector3_new    = Vector3.new
-local Color3_fromRGB = Color3.fromRGB
-local Drawing_new    = Drawing.new
-
 local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
 local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
 
-local cachedLocalPlayer = Players.LocalPlayer
-local function getLocalPlayer()
-	if not cachedLocalPlayer then
-		cachedLocalPlayer = Players.LocalPlayer
-	end
-	return cachedLocalPlayer
+local localPlayer = Players.LocalPlayer
+if not localPlayer then
+	local conn
+	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end)
 end
 
-local COLOR_OUTLINE         = Color3_fromRGB(0, 0, 0)
-local COLOR_HEALTH_TRACK    = Color3_fromRGB(15, 15, 15)
-local DEFAULT_RIG_BBOX_SIZE = Vector3_new(4, 5.5, 2)
+local cachedLimbBlocked = nil
+local function getLimbBlockedMap()
+	if cachedLimbBlocked then
+		return cachedLimbBlocked
+	end
+	local limbData = globalEnv.limbExtenderData
+	local blocked  = limbData and limbData.limbBlocked
+	if blocked then
+		cachedLimbBlocked = blocked
+	end
+	return blocked
+end
+
+local COLOR_OUTLINE         = Color3.fromRGB(0, 0, 0)
+local COLOR_HEALTH_TRACK    = Color3.fromRGB(15, 15, 15)
+local DEFAULT_RIG_BBOX_SIZE = Vector3.new(4, 5.5, 2)
 local RADAR_RADIUS_FACTOR   = 0.48
 local RADAR_MIN_RADIUS      = 90
 local RADAR_MAX_RADIUS      = 320
@@ -109,12 +109,12 @@ local DEFAULT_SKELETON_MAPS = {
 
 local DEFAULT_OPTIONS = {
 	Enabled              = true,
-	Color                = Color3_fromRGB(255, 50, 50),
-	Box3DColor           = Color3_fromRGB(255, 50, 50),
-	HealthColor          = Color3_fromRGB(9, 255, 0),
-	EmptyColor           = Color3_fromRGB(255, 0, 0),
-	SkeletonColor        = Color3_fromRGB(255, 157, 0),
-	TextColor            = Color3_fromRGB(255, 255, 255),
+	Color                = Color3.fromRGB(255, 50, 50),
+	Box3DColor           = Color3.fromRGB(255, 50, 50),
+	HealthColor          = Color3.fromRGB(9, 255, 0),
+	EmptyColor           = Color3.fromRGB(255, 0, 0),
+	SkeletonColor        = Color3.fromRGB(255, 157, 0),
+	TextColor            = Color3.fromRGB(255, 255, 255),
 	TextSize             = 16,
 	ShowDistance         = false,
 	UseOffscreenPoint    = true,
@@ -140,7 +140,7 @@ local function cloneDeep(src, seen)
 	if type(src) ~= "table" then return src end
 	if seen and seen[src] then return seen[src] end
 	seen = seen or {}
-	local copy = table_clone(src)
+	local copy = table.clone(src)
 	seen[src] = copy
 	for k, v in copy do
 		if type(v) == "table" then
@@ -187,12 +187,11 @@ local function computeUnextendedBBoxSize(model, root)
 		end
 	end
 
-	local limbData = globalEnv.limbExtenderData
-	local blocked  = limbData and limbData.limbBlocked
+	local blocked = getLimbBlockedMap()
 
 	if not blocked then
-		local okBB, _, bbSize = pcall(model.GetBoundingBox, model)
-		if okBB and bbSize and bbSize.Magnitude > 0.1 and bbSize.Magnitude < 60 then
+		local _, bbSize = model:GetBoundingBox()
+		if bbSize and bbSize.Magnitude > 0.1 and bbSize.Magnitude < 60 then
 			return bbSize
 		end
 		return DEFAULT_RIG_BBOX_SIZE
@@ -208,8 +207,8 @@ local function computeUnextendedBBoxSize(model, root)
 	end
 
 	if not hasBlockedPart then
-		local okBB, _, bbSize = pcall(model.GetBoundingBox, model)
-		if okBB and bbSize and bbSize.Magnitude > 0.1 and bbSize.Magnitude < 60 then
+		local _, bbSize = model:GetBoundingBox()
+		if bbSize and bbSize.Magnitude > 0.1 and bbSize.Magnitude < 60 then
 			return bbSize
 		end
 		return DEFAULT_RIG_BBOX_SIZE
@@ -220,8 +219,8 @@ local function computeUnextendedBBoxSize(model, root)
 		return DEFAULT_RIG_BBOX_SIZE
 	end
 
-	local minX, minY, minZ =  math_huge,  math_huge,  math_huge
-	local maxX, maxY, maxZ = -math_huge, -math_huge, -math_huge
+	local minX, minY, minZ =  math.huge,  math.huge,  math.huge
+	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
 	local count = 0
 
 	for i = 1, #descs do
@@ -244,10 +243,10 @@ local function computeUnextendedBBoxSize(model, root)
 	end
 
 	if count > 0 then
-		local computed = Vector3_new(
-			math_clamp(maxX - minX, 0.5, 40),
-			math_clamp(maxY - minY, 0.5, 40),
-			math_clamp(maxZ - minZ, 0.5, 40)
+		local computed = Vector3.new(
+			math.clamp(maxX - minX, 0.5, 40),
+			math.clamp(maxY - minY, 0.5, 40),
+			math.clamp(maxZ - minZ, 0.5, 40)
 		)
 		if computed.Magnitude > 0.1 and computed.Magnitude < 60 then
 			return computed
@@ -284,7 +283,7 @@ local function createDrawingSlot(bucketKind)
 		return nil
 	end
 
-	local ok, obj = pcall(Drawing_new, rawType)
+	local ok, obj = pcall(Drawing.new, rawType)
 	if not ok or not obj then
 		if rawType == "Triangle" then
 			supportsTriangle = false
@@ -354,12 +353,12 @@ local function setSlotLine(slot, x1, y1, x2, y2, color)
 	if slot.x1 ~= x1 or slot.y1 ~= y1 then
 		slot.x1  = x1
 		slot.y1  = y1
-		raw.From = Vector2_new(x1, y1)
+		raw.From = Vector2.new(x1, y1)
 	end
 	if slot.x2 ~= x2 or slot.y2 ~= y2 then
 		slot.x2 = x2
 		slot.y2 = y2
-		raw.To  = Vector2_new(x2, y2)
+		raw.To  = Vector2.new(x2, y2)
 	end
 	if color and slot.col ~= color then
 		slot.col  = color
@@ -376,12 +375,12 @@ local function setSlotSquare(slot, x, y, w, h, color)
 	if slot.x1 ~= x or slot.y1 ~= y then
 		slot.x1      = x
 		slot.y1      = y
-		raw.Position = Vector2_new(x, y)
+		raw.Position = Vector2.new(x, y)
 	end
 	if slot.x2 ~= w or slot.y2 ~= h then
 		slot.x2  = w
 		slot.y2  = h
-		raw.Size = Vector2_new(w, h)
+		raw.Size = Vector2.new(w, h)
 	end
 	if color and slot.col ~= color then
 		slot.col  = color
@@ -398,17 +397,17 @@ local function setSlotTriangle(slot, ax, ay, bx, by, cx, cy, color)
 	if slot.x1 ~= ax or slot.y1 ~= ay then
 		slot.x1    = ax
 		slot.y1    = ay
-		raw.PointA = Vector2_new(ax, ay)
+		raw.PointA = Vector2.new(ax, ay)
 	end
 	if slot.x2 ~= bx or slot.y2 ~= by then
 		slot.x2    = bx
 		slot.y2    = by
-		raw.PointB = Vector2_new(bx, by)
+		raw.PointB = Vector2.new(bx, by)
 	end
 	if slot.x3 ~= cx or slot.y3 ~= cy then
 		slot.x3    = cx
 		slot.y3    = cy
-		raw.PointC = Vector2_new(cx, cy)
+		raw.PointC = Vector2.new(cx, cy)
 	end
 	if color and slot.col ~= color then
 		slot.col  = color
@@ -437,7 +436,7 @@ local function setSlotText(slot, text, cx, y, size, color)
 	if slot.x1 ~= cx or slot.y1 ~= y then
 		slot.x1      = cx
 		slot.y1      = y
-		raw.Position = Vector2_new(cx, y)
+		raw.Position = Vector2.new(cx, y)
 	end
 	if not slot.vis then
 		slot.vis    = true
@@ -528,9 +527,9 @@ local function newPool()
 					destroyDrawingObject(slot.raw)
 				end
 			end
-			table_clear(slots)
+			table.clear(slots)
 		end
-		table_clear(self.Objects)
+		table.clear(self.Objects)
 	end
 
 	return self
@@ -545,7 +544,7 @@ local function buildBoneGraphFromMap(model, map, childrenMapBuilt)
 	if not map then return parts, links end
 
 	if not childrenMapBuilt then
-		table_clear(scratchChildPartMap)
+		table.clear(scratchChildPartMap)
 		local children = model:GetChildren()
 		for i = 1, #children do
 			local ch = children[i]
@@ -555,7 +554,7 @@ local function buildBoneGraphFromMap(model, map, childrenMapBuilt)
 		end
 	end
 
-	table_clear(scratchPartToIdx)
+	table.clear(scratchPartToIdx)
 	local linkLen = 0
 	local partLen = 0
 
@@ -605,13 +604,13 @@ local function buildBoneGraphFromMap(model, map, childrenMapBuilt)
 		end
 	end
 
-	table_clear(scratchPartToIdx)
+	table.clear(scratchPartToIdx)
 	return parts, links
 end
 
 local function resolveBoneGraphForModel(model, hum, maps)
 	if not maps then return {}, {} end
-	table_clear(scratchChildPartMap)
+	table.clear(scratchChildPartMap)
 	local children = model:GetChildren()
 	for i = 1, #children do
 		local ch = children[i]
@@ -623,7 +622,7 @@ local function resolveBoneGraphForModel(model, hum, maps)
 	local parts, links
 	if hum and maps[hum.RigType.Name] then
 		parts, links = buildBoneGraphFromMap(model, maps[hum.RigType.Name], true)
-		table_clear(scratchChildPartMap)
+		table.clear(scratchChildPartMap)
 		return parts, links
 	end
 
@@ -631,7 +630,7 @@ local function resolveBoneGraphForModel(model, hum, maps)
 	if #links == 0 then
 		parts, links = buildBoneGraphFromMap(model, maps.R6, true)
 	end
-	table_clear(scratchChildPartMap)
+	table.clear(scratchChildPartMap)
 	return parts, links
 end
 
@@ -687,18 +686,11 @@ function SIXSEVENESP.new(config)
 	self._cachedFOV          = -1
 	self._cachedFOVMode      = nil
 	self._cachedFocalLen     = 500
-	self._cachedCenter       = Vector2_new(0, 0)
-	self._cachedTracerBottom = Vector2_new(0, 0)
-	self._cachedTracerTop    = Vector2_new(0, 10)
-
-	self._frameCam          = nil
-	self._frameCamCF        = nil
-	self._frameCamPos       = nil
-	self._frameVP           = nil
-	self._frameCenter       = nil
-	self._frameFocalLen     = nil
-	self._frameTracerOrigin = nil
-	self._frameMousePos     = nil
+	self._cachedCenter       = Vector2.new(0, 0)
+	self._cachedTracerBottom = Vector2.new(0, 0)
+	self._cachedTracerTop    = Vector2.new(0, 10)
+	self._camPosVec          = nil
+	self._frameMousePos      = nil
 
 	self._camX   = 0
 	self._camY   = 0
@@ -737,8 +729,7 @@ function SIXSEVENESP:GetLocalCharacter()
 	if custom and custom.Parent then
 		return custom
 	end
-	local lp = getLocalPlayer()
-	return lp and lp.Character or nil
+	return localPlayer and localPlayer.Character or nil
 end
 
 function SIXSEVENESP:SetOptions(options)
@@ -781,7 +772,7 @@ function SIXSEVENESP:Get(key)
 end
 
 function SIXSEVENESP:GetCamera()
-	local cam = self._frameCam or self._camCache
+	local cam = self._camCache
 	if not cam or not cam.Parent then
 		cam = Workspace.CurrentCamera
 		self._camCache = cam
@@ -853,8 +844,8 @@ function SIXSEVENESP:ClearCharacters()
 			meta._destroyingConn:Disconnect()
 		end
 	end
-	table_clear(self._tracked)
-	table_clear(self._meta)
+	table.clear(self._tracked)
+	table.clear(self._meta)
 	self._forceNextFrame = true
 end
 
@@ -880,7 +871,7 @@ function SIXSEVENESP:GetMeta(model)
 
 	local hum               = model:FindFirstChildOfClass("Humanoid")
 	local boneParts, links  = resolveBoneGraphForModel(model, hum, self.Config.SkeletonMaps)
-	local freq              = math_max(1, self.Config.LOD.OcclusionFrequency or 4)
+	local freq              = math.max(1, self.Config.LOD.OcclusionFrequency or 4)
 	local staticBBoxSize    = hum and DEFAULT_RIG_BBOX_SIZE or computeUnextendedBBoxSize(model, root)
 
 	staggerCounter = (staggerCounter + 1) % 12
@@ -916,7 +907,7 @@ function SIXSEVENESP:GetMeta(model)
 		boxY2             = 0,
 		pts               = nil,
 		occluded          = false,
-		occludeAt         = -freq + math_random(0, freq - 1),
+		occludeAt         = -freq + math.random(0, freq - 1),
 		ignoreList        = { model, nil },
 		_lastIgnoredLocal = false,
 		_healthFrame      = -100,
@@ -930,7 +921,7 @@ function SIXSEVENESP:GetMeta(model)
 		_fmtLabel         = nil,
 		_fmtBase          = nil,
 		_fmtDist          = -1,
-		pivot             = Vector3_new(),
+		pivot             = Vector3.new(),
 	}
 
 	self._meta[model] = meta
@@ -975,7 +966,7 @@ function SIXSEVENESP:_computeScreenDirectionXYZ(px, py, pz)
 		local dz  = pz - self._camZ
 		local rx  = dx * self._r00 + dy * self._r10 + dz * self._r20
 		local ry  = -(dx * self._r01 + dy * self._r11 + dz * self._r21)
-		local len = math_sqrt(rx * rx + ry * ry)
+		local len = math.sqrt(rx * rx + ry * ry)
 		if len == 0 then
 			return self._halfWX, self._halfHY, 0, -1
 		end
@@ -987,10 +978,10 @@ function SIXSEVENESP:_computeScreenDirectionXYZ(px, py, pz)
 	if not cam then return nil end
 	local camCF  = cam.CFrame
 	local center = cam.ViewportSize * 0.5
-	local vec    = Vector3_new(px, py, pz) - camCF.Position
+	local vec    = Vector3.new(px, py, pz) - camCF.Position
 	local rx     = vec:Dot(camCF.RightVector)
 	local ry     = -vec:Dot(camCF.UpVector)
-	local len    = math_sqrt(rx * rx + ry * ry)
+	local len    = math.sqrt(rx * rx + ry * ry)
 	if len == 0 then
 		return center.X, center.Y, 0, -1
 	end
@@ -1001,7 +992,7 @@ end
 function SIXSEVENESP:_computeScreenDirection(pos)
 	local cx, cy, dirX, dirY = self:_computeScreenDirectionXYZ(pos.X, pos.Y, pos.Z)
 	if not cx then return nil, nil end
-	return Vector2_new(cx, cy), Vector2_new(dirX, dirY)
+	return Vector2.new(cx, cy), Vector2.new(dirX, dirY)
 end
 
 function SIXSEVENESP:GetOffscreenPoint(pos, inset)
@@ -1009,12 +1000,12 @@ function SIXSEVENESP:GetOffscreenPoint(pos, inset)
 	if not cx then return nil, nil end
 
 	local pad  = inset or 0
-	local maxX = math_max(1, cx - pad)
-	local maxY = math_max(1, cy - pad)
-	local sx   = dirX ~= 0 and math_abs(maxX / dirX) or math_huge
-	local sy   = dirY ~= 0 and math_abs(maxY / dirY) or math_huge
-	local t    = math_min(sx, sy)
-	return Vector2_new(cx + dirX * t, cy + dirY * t), Vector2_new(dirX, dirY)
+	local maxX = math.max(1, cx - pad)
+	local maxY = math.max(1, cy - pad)
+	local sx   = dirX ~= 0 and math.abs(maxX / dirX) or math.huge
+	local sy   = dirY ~= 0 and math.abs(maxY / dirY) or math.huge
+	local t    = math.min(sx, sy)
+	return Vector2.new(cx + dirX * t, cy + dirY * t), Vector2.new(dirX, dirY)
 end
 
 function SIXSEVENESP:ToScreenPoint(pos, allowOffscreen)
@@ -1030,7 +1021,7 @@ function SIXSEVENESP:ToScreenPoint(pos, allowOffscreen)
 				return edge, false
 			end
 		end
-		return Vector2_new(sx, sy), onScreen
+		return Vector2.new(sx, sy), onScreen
 	end
 
 	local cam = self:GetCamera()
@@ -1044,7 +1035,7 @@ function SIXSEVENESP:ToScreenPoint(pos, allowOffscreen)
 		end
 	end
 
-	return Vector2_new(p.X, p.Y), onScreen
+	return Vector2.new(p.X, p.Y), onScreen
 end
 
 function SIXSEVENESP:GetModelBBox(model, meta)
@@ -1107,8 +1098,8 @@ function SIXSEVENESP:_compute2DBoxBounds(model, meta, rootSX, rootSY, rootDepth,
 		botX, botY, botZ = self:_projectScalars(px - ux, py - uy, pz - uz)
 	else
 		local cam = self:GetCamera()
-		local tRaw = cam:WorldToViewportPoint(Vector3_new(px + ux, py + uy, pz + uz))
-		local bRaw = cam:WorldToViewportPoint(Vector3_new(px - ux, py - uy, pz - uz))
+		local tRaw = cam:WorldToViewportPoint(Vector3.new(px + ux, py + uy, pz + uz))
+		local bRaw = cam:WorldToViewportPoint(Vector3.new(px - ux, py - uy, pz - uz))
 		topX, topY, topZ = tRaw.X, tRaw.Y, tRaw.Z
 		botX, botY, botZ = bRaw.X, bRaw.Y, bRaw.Z
 	end
@@ -1118,8 +1109,8 @@ function SIXSEVENESP:_compute2DBoxBounds(model, meta, rootSX, rootSY, rootDepth,
 		return false
 	end
 
-	local height   = math_abs(topY - botY)
-	local focalLen = self._frameFocalLen
+	local height   = math.abs(topY - botY)
+	local focalLen = self._hasMat and self._focal or self._cachedFocalLen
 	if focalLen and depth > 0.1 then
 		local minProjH = (size.X * 0.5) * focalLen / depth
 		if height < minProjH then
@@ -1159,10 +1150,10 @@ function SIXSEVENESP:Get2DBoxPoints(model, meta, rootScreenPos, rootOnScreen)
 		meta.pts = pts
 	end
 	local x1, y1, x2, y2 = meta.boxX1, meta.boxY1, meta.boxX2, meta.boxY2
-	pts[1] = Vector2_new(x1, y1)
-	pts[2] = Vector2_new(x2, y1)
-	pts[3] = Vector2_new(x1, y2)
-	pts[4] = Vector2_new(x2, y2)
+	pts[1] = Vector2.new(x1, y1)
+	pts[2] = Vector2.new(x2, y1)
+	pts[3] = Vector2.new(x1, y2)
+	pts[4] = Vector2.new(x2, y2)
 	return pts
 end
 
@@ -1196,7 +1187,7 @@ function SIXSEVENESP:_compute3DBoxScalarCorners(model, meta)
 				valid[idx] = false
 				return
 			end
-			local s, ok = cam:WorldToViewportPoint(Vector3_new(wx, wy, wz))
+			local s, ok = cam:WorldToViewportPoint(Vector3.new(wx, wy, wz))
 			sx, sy, depth, onScr = s.X, s.Y, s.Z, ok
 		end
 		local isOk = onScr and depth > 0
@@ -1224,7 +1215,7 @@ function SIXSEVENESP:Get3DBoxCorners(model, meta)
 	if not cxArr then return nil end
 	local corners = scratchCorners
 	for i = 1, 8 do
-		corners[i] = Vector2_new(cxArr[i], cyArr[i])
+		corners[i] = Vector2.new(cxArr[i], cyArr[i])
 	end
 	return corners, valid
 end
@@ -1246,7 +1237,7 @@ function SIXSEVENESP:IsObstructedThrottled(pivot, model, localChar, meta, frame)
 	meta.occludeAt               = frame
 	self._occlusionDoneThisFrame = self._occlusionDoneThisFrame + 1
 
-	local camPos = self._frameCamPos
+	local camPos = self._camPosVec
 	if not camPos then
 		local cam = self:GetCamera()
 		if not cam then
@@ -1290,8 +1281,7 @@ function SIXSEVENESP:IsObstructedThrottled(pivot, model, localChar, meta, frame)
 	if result then
 		local hit = result.Instance
 		if hit then
-			local limbData = globalEnv.limbExtenderData
-			local blocked  = limbData and limbData.limbBlocked
+			local blocked = getLimbBlockedMap()
 			if not (blocked and blocked[hit]) then
 				solid = hit.Transparency < 0.7
 			end
@@ -1306,7 +1296,7 @@ function SIXSEVENESP:_drawOffscreenArrowFast(pivot, color)
 	local cx, cy, dirX, dirY = self:_computeScreenDirectionXYZ(pivot.X, pivot.Y, pivot.Z)
 	if not cx then return end
 
-	local radius = math_clamp(math_min(cx, cy) * RADAR_RADIUS_FACTOR, RADAR_MIN_RADIUS, RADAR_MAX_RADIUS)
+	local radius = math.clamp(math.min(cx, cy) * RADAR_RADIUS_FACTOR, RADAR_MIN_RADIUS, RADAR_MAX_RADIUS)
 	local tipX   = (cx + dirX * radius) // 1
 	local tipY   = (cy + dirY * radius) // 1
 	local baseX  = cx + dirX * (radius - ARROW_LENGTH)
@@ -1419,15 +1409,18 @@ end
 
 function SIXSEVENESP:_resolveTracerOriginXY(tracerOrigin)
 	if tracerOrigin == nil or tracerOrigin == "Bottom" then
-		local o = self._frameTracerOrigin
-		if o then return o.X, o.Y end
+		if self._hasMat then
+			local o = self._cachedTracerBottom
+			return o.X, o.Y
+		end
 		local cam = self:GetCamera()
 		if not cam then return nil end
 		local vp = cam.ViewportSize
 		return (vp.X * 0.5) // 1, (vp.Y - 10) // 1
 	elseif tracerOrigin == "Center" then
-		local c = self._frameCenter
-		if c then return c.X // 1, c.Y // 1 end
+		if self._hasMat then
+			return self._halfWX // 1, self._halfHY // 1
+		end
 		local cam = self:GetCamera()
 		if not cam then return nil end
 		local vp = cam.ViewportSize
@@ -1601,7 +1594,7 @@ function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, fr
 			meta._healthPctInt = -1
 			return
 		end
-		local pct = math_clamp(hum.Health / maxH, 0, 1)
+		local pct = math.clamp(hum.Health / maxH, 0, 1)
 		pctInt    = (pct * 100 + 0.5) // 1
 		if pctInt ~= meta._healthPctInt or meta._lastFullCol ~= fullColor or meta._lastEmptyCol ~= emptyColor then
 			meta._healthPctInt = pctInt
@@ -1656,7 +1649,7 @@ function SIXSEVENESP:_drawLabelFast(model, x1, y1, x2, textSize, textColor, dist
 		if meta._fmtBase == baseLabel and meta._fmtDist == distStuds and meta._fmtLabel then
 			finalLabel = meta._fmtLabel
 		else
-			finalLabel     = string_format("%s [%dst]", baseLabel, distStuds)
+			finalLabel     = string.format("%s [%dst]", baseLabel, distStuds)
 			meta._fmtBase  = baseLabel
 			meta._fmtDist  = distStuds
 			meta._fmtLabel = finalLabel
@@ -1678,7 +1671,7 @@ function SIXSEVENESP:DrawLabel(model, pts, opts, meta)
 			local tl, tr  = pts[1], pts[2]
 			local cx      = ((tl.X + tr.X) * 0.5) // 1
 			local anchorY = (tl.Y - size - 3) // 1
-			local txt     = distStuds and string_format("%s [%dst]", opts.Text, distStuds) or opts.Text
+			local txt     = distStuds and string.format("%s [%dst]", opts.Text, distStuds) or opts.Text
 			setSlotText(slot, txt, cx, anchorY, size, textColor)
 		end
 		return
@@ -1756,8 +1749,8 @@ function SIXSEVENESP:RenderStep(dt)
 	local cam = Workspace.CurrentCamera
 	self._camCache = cam
 	if not cam then
-		self._frameCam = nil
-		self._hasMat   = false
+		self._camPosVec = nil
+		self._hasMat    = false
 		self._pool:BeginFrame()
 		self._pool:EndFrame()
 		return
@@ -1808,42 +1801,34 @@ function SIXSEVENESP:RenderStep(dt)
 		self._cachedFOV     = fov
 		self._cachedFOVMode = fovMode
 
-		local halfTan = math_tan(math_rad(math_clamp(fov, 1, 179) * 0.5))
+		local halfTan = math.tan(math.rad(math.clamp(fov, 1, 179) * 0.5))
 		local refAxis = vpY
 		if fovMode == FOV_DIAGONAL then
-			refAxis = math_sqrt(vpX * vpX + vpY * vpY)
+			refAxis = math.sqrt(vpX * vpX + vpY * vpY)
 		elseif fovMode == FOV_MAX_AXIS then
-			refAxis = math_max(vpX, vpY)
+			refAxis = math.max(vpX, vpY)
 		end
 
 		self._cachedFocalLen     = halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
-		self._cachedCenter       = Vector2_new(vpX * 0.5, vpY * 0.5)
-		self._cachedTracerBottom = Vector2_new((vpX * 0.5) // 1, (vpY - 10) // 1)
+		self._cachedCenter       = Vector2.new(vpX * 0.5, vpY * 0.5)
+		self._cachedTracerBottom = Vector2.new((vpX * 0.5) // 1, (vpY - 10) // 1)
 	end
 
 	local cx, cy, cz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = camCF:GetComponents()
-	self._camX   = cx;  self._camY = cy;  self._camZ = cz
-	self._r00    = r00; self._r10  = r10; self._r20  = r20
-	self._r01    = r01; self._r11  = r11; self._r21  = r21
-	self._r02    = r02; self._r12  = r12; self._r22  = r22
-	self._vpX    = vpX; self._vpY  = vpY
-	self._halfWX = vpX * 0.5
-	self._halfHY = vpY * 0.5
-	self._focal  = self._cachedFocalLen
-	self._hasMat = true
-
-	local camPos            = camCF.Position
-	self._frameCam          = cam
-	self._frameCamCF        = camCF
-	self._frameCamPos       = camPos
-	self._frameVP           = vp
-	self._frameCenter       = self._cachedCenter
-	self._frameFocalLen     = self._cachedFocalLen
-	self._frameTracerOrigin = self._cachedTracerBottom
+	self._camX      = cx;  self._camY = cy;  self._camZ = cz
+	self._r00       = r00; self._r10  = r10; self._r20  = r20
+	self._r01       = r01; self._r11  = r11; self._r21  = r21
+	self._r02       = r02; self._r12  = r12; self._r22  = r22
+	self._vpX       = vpX; self._vpY  = vpY
+	self._halfWX    = vpX * 0.5
+	self._halfHY    = vpY * 0.5
+	self._focal     = self._cachedFocalLen
+	self._camPosVec = camCF.Position
+	self._hasMat    = true
 
 	local cfg     = self.Config
 	local lod     = cfg.LOD
-	local baseOcc = math_max(1, lod.OcclusionFrequency or 4)
+	local baseOcc = math.max(1, lod.OcclusionFrequency or 4)
 	local baseMax = cfg.MaxOcclusionChecksPerFrame or 15
 	local emaDt   = self._emaDt
 
@@ -1867,7 +1852,7 @@ function SIXSEVENESP:RenderStep(dt)
 		worldStride = 2
 		boneStride  = 2
 		self._effectiveOccFreq      = baseOcc * 2
-		self._effectiveMaxOcclusion = math_max(4, baseMax // 2)
+		self._effectiveMaxOcclusion = math.max(4, baseMax // 2)
 	end
 	self._worldStride = worldStride
 	self._boneStride  = boneStride
@@ -2006,7 +1991,7 @@ function SIXSEVENESP:RenderStep(dt)
 									end
 
 									if flags.Label then
-										local distStuds = showDist and ((math_sqrt(distSq) + 0.5) // 1) or nil
+										local distStuds = showDist and ((math.sqrt(distSq) + 0.5) // 1) or nil
 										self:_drawLabelFast(model, meta.boxX1, meta.boxY1, meta.boxX2, cfgTextSize, cfgTextCol, distStuds, meta, frame)
 									end
 								end
@@ -2022,11 +2007,11 @@ function SIXSEVENESP:RenderStep(dt)
 		for i = 1, untrackN do
 			self:Untrack(toUntrack[i])
 		end
-		table_clear(toUntrack)
+		table.clear(toUntrack)
 	end
 
-	self._frameCam = nil
-	self._hasMat   = false
+	self._camPosVec = nil
+	self._hasMat    = false
 	self._pool:EndFrame()
 end
 
@@ -2055,7 +2040,7 @@ function SIXSEVENESP:Stop()
 			conn:Disconnect()
 		end
 	end
-	table_clear(self._connections)
+	table.clear(self._connections)
 	self._pool:Reset()
 end
 
