@@ -365,7 +365,6 @@ local function cleanup()
 		extender:Set("NPC_REQUIRE_HUMANOID", savedSettings.NPC_REQUIRE_HUMANOID)
 		extender:Set("NPC_FILTER", savedSettings.NPC_FILTER)
 		extender:Set("CUSTOM_HEALTH_CHECK", savedSettings.CUSTOM_HEALTH_CHECK)
-		extender:Set("DEATH_DETECT_METHOD", savedSettings.DEATH_DETECT_METHOD)
 		if savedSettings.wroteESPHealthResolver then
 			extender:Set("ESP_HEALTH_RESOLVER", savedSettings.ESP_HEALTH_RESOLVER)
 		end
@@ -388,7 +387,6 @@ local function setup()
 			NPC_REQUIRE_HUMANOID   = extender:Get("NPC_REQUIRE_HUMANOID"),
 			NPC_FILTER             = extender:Get("NPC_FILTER"),
 			CUSTOM_HEALTH_CHECK    = extender:Get("CUSTOM_HEALTH_CHECK"),
-			DEATH_DETECT_METHOD    = extender:Get("DEATH_DETECT_METHOD"),
 			ESP_HEALTH_RESOLVER    = prevResolver,
 			wroteESPHealthResolver = prevResolver == nil,
 		}
@@ -396,7 +394,6 @@ local function setup()
 	extender:Set("NPC_REQUIRE_HUMANOID", false)
 	extender:Set("NPC_FILTER", isBRM5AICharacter)
 	extender:Set("CUSTOM_HEALTH_CHECK", brm5HealthCheck)
-	extender:Set("DEATH_DETECT_METHOD", "Custom")
 	if savedSettings.wroteESPHealthResolver then
 		extender:Set("ESP_HEALTH_RESOLVER", brm5ESPHealthResolver)
 	end
