@@ -24,9 +24,8 @@ limbData.limbBlocked          = limbData.limbBlocked          or setmetatable({}
 limbData.ownWatchCallbacks    = limbData.ownWatchCallbacks    or setmetatable({}, { __mode = "k" })
 limbData._spoofReadKeys       = limbData._spoofReadKeys       or {}
 limbData._spoofWriteKeys      = limbData._spoofWriteKeys      or {}
-limbData._cleanPassKeys       = limbData._cleanPassKeys       or {}
 limbData._spoofFirstByte      = limbData._spoofFirstByte      or {}
-limbData._gameScriptSources   = limbData._gameScriptSources   or {}
+limbData._gameScriptFns       = limbData._gameScriptFns       or {}
 limbData.chamsIdCounter       = limbData.chamsIdCounter       or 0
 limbData._hooksV2Installed    = limbData._hooksV2Installed    or false
 limbData._propSigHookInstalled = limbData._propSigHookInstalled or false
@@ -179,24 +178,6 @@ local PROP_ALIASES = {
 	assemblyCenterOfMass = "AssemblyCenterOfMass",
 }
 
-local HOT_CLEAN_KEYS = {
-	"Position", "CFrame", "Parent", "Name", "ClassName",
-	"Orientation", "Rotation", "Velocity",
-	"AssemblyLinearVelocity", "AssemblyAngularVelocity",
-	"LocalTransparencyModifier", "Color", "BrickColor", "Material",
-	"Anchored", "Archivable", "CanQuery", "Locked", "Reflectance", "Shape",
-	"PivotOffset", "Origin", "ExtentsSize", "PrimaryPart",
-	"Health", "MaxHealth", "RigType", "WalkSpeed", "JumpPower",
-	"Visible", "Enabled", "Adornee", "Text", "From", "To",
-	"ViewportSize", "FieldOfView", "FieldOfViewMode", "CurrentCamera",
-	"RightVector", "UpVector", "LookVector", "XVector", "YVector", "ZVector",
-	"X", "Y", "Z", "Magnitude", "Unit",
-	"UserId", "Team", "Character", "DisplayName",
-	"FindFirstChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA",
-	"FindFirstAncestorWhichIsA", "GetChildren", "GetDescendants",
-	"IsA", "IsDescendantOf", "WaitForChild", "GetPivot", "Raycast",
-}
-
 local CLAMPED_UNIT_KEYS = {
 	LIMB_TRANSPARENCY          = true,
 	CHAMS_FILL_TRANSPARENCY    = true,
@@ -216,23 +197,18 @@ local ESP_DIRECT_KEY_MAP = {
 	ESP_FILTER_LOCAL    = "FilterLocalCharacter",
 	ESP_TRACER_ORIGIN   = "TracerOrigin",
 	ESP_CAN_DRAW        = "CanDraw",
+	ESP_HEALTH_RESOLVER = "HealthResolver",
 }
 
-local SWEPT_BLOCKED_PROPS = {}
-local STATIC_WATCH_PROPS  = {}
-local spoofReadKeys       = limbData._spoofReadKeys
-local spoofWriteKeys      = limbData._spoofWriteKeys
-local cleanPassKeys       = limbData._cleanPassKeys
-local spoofFirstByte      = limbData._spoofFirstByte
+local SWEPT_BLOCKED_PROPS  = {}
+local WATCH_PROP_TO_TARGET = {}
+local spoofReadKeys        = limbData._spoofReadKeys
+local spoofWriteKeys       = limbData._spoofWriteKeys
+local spoofFirstByte       = limbData._spoofFirstByte
 
 table.clear(spoofReadKeys)
 table.clear(spoofWriteKeys)
-table.clear(cleanPassKeys)
 table.clear(spoofFirstByte)
-
-for i = 1, #HOT_CLEAN_KEYS do
-	cleanPassKeys[HOT_CLEAN_KEYS[i]] = true
-end
 
 for prop, info in LIMB_PROPS do
 	local origField = "Original" .. prop
@@ -242,7 +218,7 @@ for prop, info in LIMB_PROPS do
 		spoofWriteKeys[prop] = origField
 	end
 	if info.staticWatch then
-		STATIC_WATCH_PROPS[#STATIC_WATCH_PROPS + 1] = { prop, "Target" .. prop }
+		WATCH_PROP_TO_TARGET[prop] = "Target" .. prop
 	end
 end
 
@@ -264,7 +240,6 @@ if limbData._hooksV2DynamicCOM then
 end
 
 for k in spoofReadKeys do
-	cleanPassKeys[k] = nil
 	local b = string.byte(k, 1)
 	if b then
 		spoofFirstByte[b] = true
@@ -338,6 +313,13 @@ local SCHEMA = {
 	LIMB_CAN_TOUCH             = { default = false,   kind = "cosmetic" },
 	FORCEFIELD_CHECK           = { default = false,   kind = "manager",  manager = "FORCEFIELD_CHECK" },
 	ALT_RESET_LIMB_ON_DEATH    = { default = true,    kind = "manager",  manager = "STOP_TRACKING_ON_DEATH" },
+	DEATH_DETECT_METHOD        = { default = "Health", kind = "manager", manager = "DEATH_DETECT_METHOD" },
+	REQUIRE_ANCHOR             = { default = true,    kind = "manager",  manager = "REQUIRE_ANCHOR" },
+	NPC_REQUIRE_HUMANOID       = { default = true,    kind = "manager",  manager = "NPC_REQUIRE_HUMANOID" },
+	CUSTOM_HEALTH_CHECK        = { default = nil,     kind = "manager",  manager = "CUSTOM_HEALTH_CHECK" },
+	NPC_SPAWN_WAIT_TIMEOUT     = { default = 5,       kind = "manager",  manager = "NPC_SPAWN_WAIT_TIMEOUT" },
+	WARN_ON_CALLBACK_ERROR     = { default = true,    kind = "manager",  manager = "WARN_ON_CALLBACK_ERROR" },
+	ON_CALLBACK_ERROR          = { default = nil,     kind = "manager",  manager = "ON_CALLBACK_ERROR" },
 	PLAYER_ENABLED             = { default = true,    kind = "manager",  manager = "PLAYER_ENABLED" },
 	NPC_ENABLED                = { default = false,   kind = "manager",  manager = "NPC_ENABLED" },
 	NPC_FILTER                 = { default = nil,     kind = "manager",  manager = "NPC_FILTER" },
@@ -386,6 +368,7 @@ local SCHEMA = {
 	ESP_FAR_FLAGS              = { default = { Box = true, Tracer = true, Skeleton = false, Health = false, Label = false, Box3D = false }, kind = "esp", merge = true },
 	ESP_TEXT_RESOLVER          = { default = nil,                             kind = "esp" },
 	ESP_CAN_DRAW               = { default = nil,                             kind = "esp" },
+	ESP_HEALTH_RESOLVER        = { default = nil,                             kind = "esp" },
 	ESP_TRACER_ORIGIN          = { default = nil,                             kind = "esp" },
 
 	CHAMS                      = { default = false,                           kind = "chams" },
@@ -418,11 +401,7 @@ local function tablesShallowEqual(a, b)
 	if a == b then return true end
 	if isEmptyList(a) and isEmptyList(b) then return true end
 	if type(a) ~= "table" or type(b) ~= "table" then return false end
-	local na = #a
-	if na ~= #b then return false end
-	for i = 1, na do
-		if a[i] ~= b[i] then return false end
-	end
+	if #a ~= #b then return false end
 	for k, v in a do
 		if b[k] ~= v then return false end
 	end
@@ -460,20 +439,6 @@ local function mergeSettings(user)
 	return s
 end
 
-local function applyToggles(s, flags)
-	if type(flags) ~= "table" then
-		return { Box = false, Box3D = false, Tracer = false, Skeleton = false, Health = false, Label = false }
-	end
-	return {
-		Box      = s.ESP_BOX      and flags.Box,
-		Box3D    = s.ESP_BOX3D    and flags.Box3D,
-		Tracer   = s.ESP_TRACER   and flags.Tracer,
-		Skeleton = s.ESP_SKELETON and flags.Skeleton,
-		Health   = s.ESP_HEALTH   and flags.Health,
-		Label    = s.ESP_LABEL    and flags.Label,
-	}
-end
-
 local function resolveSizeVector(sizeVal)
 	if typeof(sizeVal) == "Vector3" then
 		return Vector3.new(
@@ -506,14 +471,14 @@ local function resolveUpdateInterval(rate)
 	return (r and r > 0) and (1 / r) or 0.125
 end
 
-local function fetchSourceFromURLs(urlList)
+local function fetchCompiledFromURLs(urlList)
 	if not (hasLoadstring and hasHttpGet) then return nil end
 	for i = 1, #urlList do
 		local okFetch, source = pcall(httpGetFn, game, urlList[i])
 		if okFetch and type(source) == "string" and source ~= "" then
 			local okCompile, fn = pcall(loadstring, source)
 			if okCompile and type(fn) == "function" then
-				return source
+				return fn
 			end
 		end
 	end
@@ -537,8 +502,8 @@ local function tryLoadFromURLs(urlList, requireResult, ...)
 	return false, nil
 end
 
-local loadingWaiters    = {}
-local gameScriptSources = limbData._gameScriptSources
+local loadingWaiters = {}
+local gameScriptFns  = limbData._gameScriptFns
 
 local function runSingleFlight(waitKey, workFn)
 	local waiters = loadingWaiters[waitKey]
@@ -582,23 +547,23 @@ local function ensureRemoteModule(cacheKey, skipSet)
 	return limbData[cacheKey]
 end
 
-local function ensureGameScriptSource(gameId, skipSet)
-	if gameScriptSources[gameId] then return gameScriptSources[gameId] end
+local function ensureGameScriptFn(gameId, skipSet)
+	if gameScriptFns[gameId] then return gameScriptFns[gameId] end
 	if skipSet and skipSet[gameId] then return nil end
 
 	local urls = GAME_SCRIPT_URLS[gameId]
 	if not urls then return nil end
 
 	runSingleFlight("game:" .. tostring(gameId), function()
-		if not gameScriptSources[gameId] then
-			local source = fetchSourceFromURLs(urls)
-			if source then
-				gameScriptSources[gameId] = source
+		if not gameScriptFns[gameId] then
+			local fn = fetchCompiledFromURLs(urls)
+			if fn then
+				gameScriptFns[gameId] = fn
 			end
 		end
 	end)
 
-	return gameScriptSources[gameId]
+	return gameScriptFns[gameId]
 end
 
 local function prefetchRemoteModules(s)
@@ -643,9 +608,9 @@ local function prefetchRemoteModules(s)
 	end
 
 	local gameId = game.GameId
-	if GAME_SCRIPT_URLS[gameId] and not gameScriptSources[gameId] then
+	if GAME_SCRIPT_URLS[gameId] and not gameScriptFns[gameId] then
 		spawnTask(function()
-			if not ensureGameScriptSource(gameId) then
+			if not ensureGameScriptFn(gameId) then
 				failedSet[gameId] = true
 			end
 		end)
@@ -934,7 +899,8 @@ limbData._getPropSigHandler = function(inst, prop)
 	return false, nil
 end
 
-local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(inst, prop)
+local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(...)
+	local inst, prop = ...
 	if limbData._active then
 		local handler = limbData._getPropSigHandler
 		if handler then
@@ -945,23 +911,11 @@ local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(inst, prop)
 		end
 	end
 	local origFn = limbData._origGetPropSig or rawGetPropChangedSig
-	return origFn(inst, prop)
+	return origFn(...)
 end) or nil
 
-limbData._readSpoof = function(data, key, preTag)
-	if data._internalWrite then
-		return false, nil
-	end
-	local tag = preTag or spoofReadKeys[key]
-	if not tag then
-		local clean = normalizeSpoofKey(key)
-		if clean ~= key then
-			tag = spoofReadKeys[clean]
-		end
-	end
-	if type(tag) == "string" then
-		return true, data[tag]
-	elseif tag == READ_SPECIAL_CHANGED then
+limbData._readSpoof = function(data, tag)
+	if tag == READ_SPECIAL_CHANGED then
 		sweepEntrySignals(data, data.Limb, nil, false)
 		local sig = getOrCreateSignalPair(data, "Changed")
 		if sig then
@@ -1000,15 +954,7 @@ local function applySpoofedWriteSignals(limb, data, canon)
 	end
 end
 
-limbData._writeSpoof = function(limb, data, key, value)
-	if data._internalWrite then
-		return false
-	end
-	local clean = normalizeSpoofKey(key)
-	local orig  = spoofWriteKeys[clean]
-	if not orig then
-		return false
-	end
+limbData._writeSpoof = function(limb, data, clean, value, orig)
 	local canon = PROP_ALIASES[clean] or clean
 	if not isValidPropValue(canon, value) then
 		return false
@@ -1033,15 +979,13 @@ end
 
 if hasCheckcaller and not limbData._hooksV2Installed then
 	local originalIndex, originalNewIndex
-	local activeLimbBlocked  = limbBlocked
-	local activeCleanPass    = cleanPassKeys
-	local activeSpoofRead    = spoofReadKeys
-	local activeSpoofWrite   = spoofWriteKeys
+	local activeLimbBlocked = limbBlocked
+	local activeSpoofRead   = spoofReadKeys
+	local activeSpoofWrite  = spoofWriteKeys
 
 	local function rawIndexHook(...)
-		local key = (2, ...)
-		if limbData._active and not activeCleanPass[key] then
-			local self = (1, ...)
+		local self, key = ...
+		if self ~= nil then
 			local data = activeLimbBlocked[self]
 			if data and not data._internalWrite and not checkcaller() then
 				local tag = activeSpoofRead[key]
@@ -1057,7 +1001,7 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 					end
 					local readSpoof = limbData._readSpoof
 					if readSpoof then
-						local hit, val = readSpoof(data, key, tag)
+						local hit, val = readSpoof(data, tag)
 						if hit then
 							return val
 						end
@@ -1069,15 +1013,21 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	end
 
 	local function rawNewIndexHook(...)
-		local key = (2, ...)
-		if limbData._active and not activeCleanPass[key] then
-			local self = (1, ...)
+		local self, key, value = ...
+		if self ~= nil then
 			local data = activeLimbBlocked[self]
 			if data and not data._internalWrite and not checkcaller() then
-				local clean = activeSpoofWrite[key] and key or normalizeSpoofKey(key)
-				if activeSpoofWrite[clean] then
+				local clean = key
+				local orig  = activeSpoofWrite[key]
+				if not orig then
+					clean = normalizeSpoofKey(key)
+					if clean ~= key then
+						orig = activeSpoofWrite[clean]
+					end
+				end
+				if orig then
 					local writeSpoof = limbData._writeSpoof
-					if writeSpoof and writeSpoof(self, data, clean, select(3, ...) then
+					if writeSpoof and writeSpoof(self, data, clean, value, orig) then
 						return
 					end
 				end
@@ -1220,16 +1170,18 @@ local function applyEntryTargets(entry, newVec, isHRP, settings)
 	recalcEntryDistFields(entry, settings.DYNAMIC_SCALE_RANGE_MULT or 1.0)
 end
 
-local function evalDynamicStep(entry, limbPos, localPos)
+local function evalDynamicStep(entry, limbPos, lx, ly, lz)
 	local baseSize  = entry.BaseTargetSize
 	local origSize  = entry.OriginalSize
 	local maxDistSq = entry._maxDistSq
-	if not baseSize or not origSize or not maxDistSq or not localPos then
+	if not baseSize or not origSize or not maxDistSq or not lx then
 		return DYNAMIC_SCALE_STEPS
 	end
 
-	local diff   = limbPos - localPos
-	local sqDist = diff:Dot(diff)
+	local dx     = limbPos.X - lx
+	local dy     = limbPos.Y - ly
+	local dz     = limbPos.Z - lz
+	local sqDist = dx * dx + dy * dy + dz * dz
 	if sqDist >= maxDistSq then
 		return DYNAMIC_SCALE_STEPS
 	end
@@ -1285,46 +1237,14 @@ local function writeLimbSize(entry, limb, targetSize, boundState, step)
 	entry._scaleStep   = step
 end
 
-local function connectPropWatch(entry, limb, propName, targetField)
-	local realSig = getRealPropSig(entry, limb, propName)
-	if not realSig then return nil end
-	local isSize = propName == "Size"
-	local cb = function()
-		if entry._internalWrite or not limb.Parent then return end
-		local prevId = beginElevated()
-		local target = entry[targetField]
-		if target ~= nil and limb[propName] ~= target then
-			setLimbPropSuppressed(entry, limb, propName, target)
-			if isSize then
-				entry._appliedSize = target
-			end
-		end
-		endElevated(prevId)
-	end
-	ownWatchCallbacks[cb] = true
-	return realSig:Connect(cb)
-end
-
-local function syncSizeWatchdog(entry, limb, dynamicEnabled)
-	if entry._sizeWatchConn then
-		entry._sizeWatchConn:Disconnect()
-		entry._sizeWatchConn = nil
-	end
-	if dynamicEnabled or not limb or entry.TargetSize == nil then return end
-	entry._sizeWatchConn = connectPropWatch(entry, limb, "Size", "TargetSize")
+local function syncSizeWatchdog(entry, _, dynamicEnabled)
+	entry._watchSize = not dynamicEnabled
 end
 
 local function disconnectEntryWatchdogs(entry)
-	if entry._sizeWatchConn then
-		entry._sizeWatchConn:Disconnect()
-		entry._sizeWatchConn = nil
-	end
-	local conns = entry._watchConns
-	if conns then
-		for i = 1, #conns do
-			conns[i]:Disconnect()
-		end
-		entry._watchConns = nil
+	if entry._watchConn then
+		entry._watchConn:Disconnect()
+		entry._watchConn = nil
 	end
 end
 
@@ -1332,21 +1252,37 @@ local function setupLimbWatchdog(entry, limb, settings)
 	if not entry or not limb then return end
 	disconnectEntryWatchdogs(entry)
 
-	local watchConns  = {}
-	entry._watchConns = watchConns
-
-	for i = 1, #STATIC_WATCH_PROPS do
-		local pair = STATIC_WATCH_PROPS[i]
-		local propName, targetField = pair[1], pair[2]
-		if entry[targetField] ~= nil then
-			local conn = connectPropWatch(entry, limb, propName, targetField)
-			if conn then
-				watchConns[#watchConns + 1] = conn
-			end
-		end
+	entry._watchSize = not settings.DYNAMIC_SCALE_ENABLED
+	local sig = entry._realChangedSig
+	if not sig then
+		entry._internalWrite = true
+		sig = limb.Changed
+		entry._internalWrite = false
+		entry._realChangedSig = sig
 	end
 
-	syncSizeWatchdog(entry, limb, settings.DYNAMIC_SCALE_ENABLED)
+	local cb = function(propName)
+		if entry._internalWrite or not limb.Parent then return end
+		local targetField = WATCH_PROP_TO_TARGET[propName]
+		if not targetField then
+			if propName == "Size" and entry._watchSize then
+				targetField = "TargetSize"
+			else
+				return
+			end
+		end
+		local target = entry[targetField]
+		if target ~= nil and limb[propName] ~= target then
+			local prevId = beginElevated()
+			setLimbPropSuppressed(entry, limb, propName, target)
+			if propName == "Size" then
+				entry._appliedSize = target
+			end
+			endElevated(prevId)
+		end
+	end
+	ownWatchCallbacks[cb] = true
+	entry._watchConn = sig:Connect(cb)
 end
 
 local LimbExtender = {}
@@ -1376,7 +1312,10 @@ function LimbExtender:_saveEntryData(char, limb)
 	else
 		entry = {}
 		cache[char] = entry
-		self._cacheCount = self._cacheCount + 1
+		local count = self._cacheCount + 1
+		self._cacheCount       = count
+		self._cacheList[count] = entry
+		self._cacheIndex[char] = count
 	end
 
 	entry._internalWrite       = true
@@ -1389,10 +1328,7 @@ function LimbExtender:_saveEntryData(char, limb)
 	entry.OriginalCastShadow   = limb.CastShadow
 	entry.OriginalMassless     = limb.Massless
 	entry.OriginalRootPriority = limb.RootPriority
-
-	if hasGetconnections then
-		entry._realChangedSig = limb.Changed
-	end
+	entry._realChangedSig      = limb.Changed
 
 	if limbData._hooksV2Installed then
 		capturePhysicsSnapshot(entry, limb)
@@ -1427,7 +1363,13 @@ function LimbExtender:_updateLocalCharacter()
 	end
 
 	self._localChar = char
-	self._localHRP  = resolveCharacterRoot(char)
+	if self._manager and type(self._manager.GetLocalAnchor) == "function" then
+		self._localHRP = self._manager:GetLocalAnchor()
+	elseif self._managerModule and type(self._managerModule.resolveCharacterRoot) == "function" then
+		self._localHRP = self._managerModule.resolveCharacterRoot(char)
+	else
+		self._localHRP = resolveCharacterRoot(char)
+	end
 	self:_syncESPLocalCharacter(char)
 
 	if char and (self._playerCache[char] or self._trackedTargets[char] ~= nil) then
@@ -1442,9 +1384,17 @@ function LimbExtender:_getLocalPosition()
 	if hrp and hrp.Parent then
 		return hrp.Position
 	end
+	if self._manager and type(self._manager.GetLocalAnchor) == "function" then
+		hrp = self._manager:GetLocalAnchor()
+		self._localHRP = hrp
+		if hrp and hrp.Parent then
+			return hrp.Position
+		end
+	end
 	local char = self._localChar
 	if char and char.Parent then
-		hrp = resolveCharacterRoot(char)
+		local resolveFn = (self._managerModule and self._managerModule.resolveCharacterRoot) or resolveCharacterRoot
+		hrp = resolveFn(char)
 		self._localHRP = hrp
 		if hrp and hrp.Parent then
 			return hrp.Position
@@ -1491,10 +1441,11 @@ function LimbExtender:_syncLimbProperties(entry, limb, resetWatchdogs, cachedLoc
 	local appliedSize, boundState, step
 	if s.DYNAMIC_SCALE_ENABLED then
 		local localPos = cachedLocalPos or self:_getLocalPosition()
-		entry._internalWrite = true
-		local limbPos = limb.Position
-		entry._internalWrite = false
-		step = evalDynamicStep(entry, limbPos, localPos)
+		if localPos then
+			step = evalDynamicStep(entry, limb.Position, localPos.X, localPos.Y, localPos.Z)
+		else
+			step = DYNAMIC_SCALE_STEPS
+		end
 		appliedSize, boundState = stepToSizeAndBound(entry, step)
 	else
 		step = DYNAMIC_SCALE_STEPS
@@ -1508,7 +1459,7 @@ function LimbExtender:_syncLimbProperties(entry, limb, resetWatchdogs, cachedLoc
 
 	runSuppressedMultiWrite(entry, limb, rawApplyTargetsBody)
 
-	if resetWatchdogs or not entry._watchConns then
+	if resetWatchdogs or not entry._watchConn then
 		setupLimbWatchdog(entry, limb, s)
 	end
 end
@@ -1575,12 +1526,23 @@ function LimbExtender:_enqueueESPRetry(char)
 			end
 			local prevId = beginElevated()
 			for model, attempts in self._espRetryQueue do
-				if not model or not model.Parent or self._trackedTargets[model] == nil or self._deadTargets[model] then
-					self._espRetryQueue[model] = nil
-				elseif self._ESP:Track(model) or attempts + 1 >= ESP_RETRY_LIMIT then
+				if not model or not model.Parent or self._trackedTargets[model] == nil then
 					self._espRetryQueue[model] = nil
 				else
-					self._espRetryQueue[model] = attempts + 1
+					local anchor = self._targetAnchors[model]
+					local hum    = self._targetHumanoids[model]
+					if (not anchor or not anchor.Parent) and self._manager and type(self._manager.GetTargetContext) == "function" then
+						local a, h = self._manager:GetTargetContext(model)
+						anchor = a or anchor
+						hum    = h or hum
+						self._targetAnchors[model]   = anchor
+						self._targetHumanoids[model] = hum
+					end
+					if self._ESP:Track(model, anchor, hum) or attempts + 1 >= ESP_RETRY_LIMIT then
+						self._espRetryQueue[model] = nil
+					else
+						self._espRetryQueue[model] = attempts + 1
+					end
 				end
 			end
 			endElevated(prevId)
@@ -1590,10 +1552,15 @@ function LimbExtender:_enqueueESPRetry(char)
 	end)
 end
 
-function LimbExtender:_attachVisuals(char)
-	if self._deadTargets[char] then return end
+function LimbExtender:_attachVisuals(char, anchor, hum)
+	if anchor == nil and hum == nil and self._manager and type(self._manager.GetTargetContext) == "function" then
+		anchor, hum = self._manager:GetTargetContext(char)
+	end
+	if anchor then self._targetAnchors[char] = anchor end
+	if hum then self._targetHumanoids[char] = hum end
+
 	if self._settings.ESP and self._ESP then
-		if not self._ESP:Track(char) then
+		if not self._ESP:Track(char, anchor or self._targetAnchors[char], hum or self._targetHumanoids[char]) then
 			self:_enqueueESPRetry(char)
 		end
 	end
@@ -1605,7 +1572,7 @@ function LimbExtender:_attachVisuals(char)
 			self._cachedChamsConfig = cfg
 		end
 		self._chamsActive = true
-		self._CHAMS.addHighlight(char, self._chamsSourceKey, cfg, 0, true)
+		self._CHAMS.addHighlight(char, self._chamsSourceKey, cfg, 0, true, anchor or self._targetAnchors[char])
 	end
 end
 
@@ -1623,43 +1590,39 @@ function LimbExtender:_isLocalChar(char)
 	return char == self._localChar or char == self._customLocalChar or (localPlayer and localPlayer.Character == char)
 end
 
-function LimbExtender:_markTargetActive(player, char)
-	local wasDead = self._deadTargets[char]
-	self._deadTargets[char] = nil
+function LimbExtender:_markTargetActive(player, char, anchor, hum)
+	if anchor then self._targetAnchors[char] = anchor end
+	if hum then self._targetHumanoids[char] = hum end
 	if self._trackedTargets[char] == nil then
 		self._trackedTargets[char] = player or false
-		self:_attachVisuals(char)
-	else
-		if player then
-			self._trackedTargets[char] = player
-		end
-		if wasDead then
-			self:_attachVisuals(char)
-		end
+		self:_attachVisuals(char, anchor, hum)
+	elseif player then
+		self._trackedTargets[char] = player
 	end
 end
 
-function LimbExtender:_onTargetAdded(player, char)
+function LimbExtender:_onTargetAdded(player, char, anchor, hum)
 	if not char or self:_isLocalChar(char) then return end
 	local prevId = beginElevated()
-	self:_markTargetActive(player, char)
+	self:_markTargetActive(player, char, anchor, hum)
 	endElevated(prevId)
 end
 
 function LimbExtender:_onTargetRemoved(char)
 	if not char then return end
 	local prevId = beginElevated()
-	self._trackedTargets[char] = nil
-	self._deadTargets[char]    = nil
+	self._trackedTargets[char]  = nil
+	self._targetAnchors[char]   = nil
+	self._targetHumanoids[char] = nil
 	self:_restoreLimb(char)
 	self:_detachVisuals(char)
 	endElevated(prevId)
 end
 
-function LimbExtender:_onTargetRevived(player, char)
+function LimbExtender:_onTargetRevived(player, char, anchor, hum)
 	if not char or self:_isLocalChar(char) then return end
 	local prevId = beginElevated()
-	self:_markTargetActive(player, char)
+	self:_markTargetActive(player, char, anchor, hum)
 	endElevated(prevId)
 end
 
@@ -1700,10 +1663,26 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 	cleanupEntrySignals(entry, targetLimb, limbAlive)
 
 	cache[char] = nil
-	if self._cacheCount > 0 then
-		self._cacheCount = self._cacheCount - 1
+	local idx   = self._cacheIndex[char]
+	local count = self._cacheCount
+	if idx then
+		self._cacheIndex[char] = nil
+		local list = self._cacheList
+		if idx ~= count then
+			local moved = list[count]
+			list[idx] = moved
+			self._cacheIndex[moved.Character] = idx
+		end
+		list[count] = nil
+		if self._scaleCursor > count - 1 then
+			self._scaleCursor = 1
+		end
 	end
-	if self._cacheCount <= 0 then
+	if count > 0 then
+		count = count - 1
+		self._cacheCount = count
+	end
+	if count <= 0 then
 		limbData._active = false
 		self:_stopDynamicLoop()
 	end
@@ -1718,37 +1697,35 @@ function LimbExtender:_applyLimbs(player, char, limb)
 	endElevated(prevId)
 end
 
-function LimbExtender:_removeLimbs(_, char, limb, fromDeath)
+function LimbExtender:_removeLimbs(_, char, limb)
 	if self._suppressOnLimbLost or not char then return end
 	local prevId = beginElevated()
 	self:_restoreLimb(char, limb)
-	if fromDeath then
-		self._deadTargets[char] = true
-		self:_detachVisuals(char)
-	elseif self._trackedTargets[char] == nil or not char.Parent then
-		self._trackedTargets[char] = nil
-		self._deadTargets[char]    = nil
+	if self._trackedTargets[char] == nil or not char.Parent then
+		self._trackedTargets[char]  = nil
+		self._targetAnchors[char]   = nil
+		self._targetHumanoids[char] = nil
 		self:_detachVisuals(char)
 	end
 	endElevated(prevId)
 end
 
 function LimbExtender:_ensureDynamicLoop()
-	if self._dynamicScaleConn or not self._running or self._destroyed then return end
+	if self._dynamicScaleActive or not self._running or self._destroyed then return end
 	if not self._settings.DYNAMIC_SCALE_ENABLED or self._cacheCount <= 0 then return end
-	self._dynamicInterval   = resolveUpdateInterval(self._settings.DYNAMIC_SCALE_UPDATE_RATE)
-	self._nextDynamicUpdate = self._dynamicInterval
-	self._dynamicScaleConn  = RunService.Heartbeat:Connect(function(dt)
+	self._dynamicInterval    = resolveUpdateInterval(self._settings.DYNAMIC_SCALE_UPDATE_RATE)
+	self._nextDynamicUpdate  = self._dynamicInterval
+	self._dynamicScaleActive = true
+	self._conns:Connect(RunService.Heartbeat, function(dt)
 		self:_stepDynamicScale(dt)
-	end)
+	end, "DynamicScale")
 end
 
 function LimbExtender:_stopDynamicLoop()
-	if self._dynamicScaleConn then
-		self._dynamicScaleConn:Disconnect()
-		self._dynamicScaleConn = nil
+	if self._dynamicScaleActive then
+		self._dynamicScaleActive = false
+		self._conns:Disconnect("DynamicScale")
 	end
-	table.clear(self._scaleQueue)
 	self._scaleCursor = 1
 end
 
@@ -1778,7 +1755,7 @@ function LimbExtender:_syncESP(skipSet)
 				if self._running then
 					self._ESP:Start()
 					for char in self._trackedTargets do
-						if not self._deadTargets[char] and not self._ESP:Track(char) then
+						if not self._ESP:Track(char, self._targetAnchors[char], self._targetHumanoids[char]) then
 							self:_enqueueESPRetry(char)
 						end
 					end
@@ -1806,25 +1783,16 @@ function LimbExtender:_syncChams(skipSet)
 		if s.CHAMS then
 			if chamsModule then
 				self._CHAMS = chamsModule
+				if type(chamsModule.setOriginProvider) == "function" then
+					chamsModule.setOriginProvider(self._originProviderFn)
+				end
 				local config = self:_buildChamsConfig()
 				self._cachedChamsConfig = config
 				if self._running and next(self._trackedTargets) ~= nil then
-					local wasActive = self._chamsActive
 					self._chamsActive = true
-					if wasActive and type(chamsModule.updateSource) == "function" and type(chamsModule.isHighlighted) == "function" then
-						chamsModule.updateSource(self._chamsSourceKey, config)
-						for char in self._trackedTargets do
-							if not self._deadTargets[char] and not chamsModule.isHighlighted(char, self._chamsSourceKey) then
-								chamsModule.addHighlight(char, self._chamsSourceKey, config, 0, true)
-							end
-						end
-					else
-						for char in self._trackedTargets do
-							if not self._deadTargets[char] then
-								if not chamsModule.updateHighlight(char, self._chamsSourceKey, config) then
-									chamsModule.addHighlight(char, self._chamsSourceKey, config, 0, true)
-								end
-							end
+					for char in self._trackedTargets do
+						if not chamsModule.updateHighlight(char, self._chamsSourceKey, config) then
+							chamsModule.addHighlight(char, self._chamsSourceKey, config, 0, true, self._targetAnchors[char])
 						end
 					end
 				end
@@ -1836,6 +1804,9 @@ function LimbExtender:_syncChams(skipSet)
 	end
 
 	if self._CHAMS and self._chamsActive then
+		if type(self._CHAMS.setOriginProvider) == "function" then
+			self._CHAMS.setOriginProvider(nil)
+		end
 		if type(self._CHAMS.removeSource) == "function" then
 			self._CHAMS.removeSource(self._chamsSourceKey)
 		else
@@ -1848,22 +1819,17 @@ function LimbExtender:_syncChams(skipSet)
 end
 
 function LimbExtender:_teardownAllTargets()
-	local cache = self._playerCache
-	if self._cacheCount > 0 then
-		local chars = {}
-		for char in cache do
-			chars[#chars + 1] = char
+	local list = self._cacheList
+	for i = self._cacheCount, 1, -1 do
+		local entry = list[i]
+		if entry and entry.Character then
+			self:_restoreLimb(entry.Character, entry.Limb)
 		end
-		for i = 1, #chars do
-			local char  = chars[i]
-			local entry = cache[char]
-			if entry then
-				self:_restoreLimb(char, entry.Limb)
-			end
-		end
-		table.clear(cache)
-		self._cacheCount = 0
 	end
+	table.clear(self._playerCache)
+	table.clear(list)
+	table.clear(self._cacheIndex)
+	self._cacheCount = 0
 	limbData._active = false
 
 	table.clear(self._espRetryQueue)
@@ -1886,7 +1852,8 @@ function LimbExtender:_teardownAllTargets()
 		end
 	end
 	table.clear(self._trackedTargets)
-	table.clear(self._deadTargets)
+	table.clear(self._targetAnchors)
+	table.clear(self._targetHumanoids)
 	self._chamsActive = false
 end
 
@@ -1937,28 +1904,26 @@ function LimbExtender:_scheduleDirtyWork()
 end
 
 function LimbExtender:_doCosmeticUpdateBatched()
-	if not self._running or self._destroyed or self._cacheCount == 0 then return end
-	local runId   = self._runId
-	local entries = {}
-	for _, entry in self._playerCache do
-		if entry.Limb and entry.Character then
-			entries[#entries + 1] = entry
-		end
-	end
-
+	local n = self._cacheCount
+	if not self._running or self._destroyed or n == 0 then return end
+	local runId          = self._runId
+	local list           = self._cacheList
 	local dynamicEnabled = self._settings.DYNAMIC_SCALE_ENABLED
-	for i = 1, #entries, COSMETIC_BATCH_SIZE do
-		if not self._running or self._destroyed or self._runId ~= runId or self._dirtyCosmetic then return end
+
+	for i = 1, n, COSMETIC_BATCH_SIZE do
+		if not self._running or self._destroyed or self._runId ~= runId or self._dirtyCosmetic then break end
 		local localPos = dynamicEnabled and self:_getLocalPosition() or nil
-		local last     = math.min(i + COSMETIC_BATCH_SIZE - 1, #entries)
+		local last     = math.min(i + COSMETIC_BATCH_SIZE - 1, n)
 		for j = i, last do
-			local entry = entries[j]
-			local limb  = entry.Limb
-			if limb and limb.Parent then
-				self:_syncLimbProperties(entry, limb, false, localPos)
+			local entry = list[j]
+			if entry then
+				local limb = entry.Limb
+				if limb and limb.Parent then
+					self:_syncLimbProperties(entry, limb, false, localPos)
+				end
 			end
 		end
-		if last < #entries then
+		if last < n then
 			task.wait()
 		end
 	end
@@ -1972,13 +1937,10 @@ function LimbExtender:_initGameScript(skipSet)
 
 	task.spawn(function()
 		local prevId = beginElevated()
-		local source = ensureGameScriptSource(gameId, skipSet)
+		local fn     = ensureGameScriptFn(gameId, skipSet)
 		local loaded = false
-		if source and hasLoadstring and not self._destroyed then
-			local okCompile, fn = pcall(loadstring, source)
-			if okCompile and type(fn) == "function" then
-				loaded = pcall(fn, self)
-			end
+		if type(fn) == "function" and not self._destroyed then
+			loaded = pcall(fn, self)
 		end
 		endElevated(prevId)
 		self._fetchingGameScript = false
@@ -2018,24 +1980,24 @@ function LimbExtender:_runGameScriptIfNeeded()
 end
 
 function LimbExtender:_syncAllSizeWatchdogs(dynamicEnabled)
-	for _, entry in self._playerCache do
-		local limb = entry.Limb
-		if limb and limb.Parent then
-			syncSizeWatchdog(entry, limb, dynamicEnabled)
+	local list = self._cacheList
+	for i = 1, self._cacheCount do
+		local entry = list[i]
+		if entry then
+			local limb = entry.Limb
+			if limb and limb.Parent then
+				syncSizeWatchdog(entry, limb, dynamicEnabled)
+			end
 		end
 	end
 end
 
-function LimbExtender:_updateSingleDynamicScale(entry, localPos)
+function LimbExtender:_updateSingleDynamicScale(entry, lx, ly, lz)
 	local limb = entry.Limb
 	if not limb or not limb.Parent or not entry._maxDistSq then return end
 
-	entry._internalWrite = true
-	local limbPos = limb.Position
-	entry._internalWrite = false
-
 	local prevStep = entry._scaleStep
-	local nextStep = evalDynamicStep(entry, limbPos, localPos)
+	local nextStep = evalDynamicStep(entry, limb.Position, lx, ly, lz)
 	if nextStep == prevStep then return end
 
 	if (prevStep == nil or prevStep >= DYNAMIC_SCALE_STEPS)
@@ -2055,63 +2017,64 @@ end
 
 function LimbExtender:_stepDynamicScale(dt)
 	if not self._running or self._destroyed then return end
-	local queue = self._scaleQueue
-	if self._cacheCount == 0 then
+	local total = self._cacheCount
+	if total == 0 then
 		self:_stopDynamicLoop()
 		return
 	end
 
+	local list     = self._cacheList
 	local interval = self._dynamicInterval
 	self._nextDynamicUpdate = self._nextDynamicUpdate + dt
-	local total    = #queue
-	local localPos = nil
 
-	if total == 0 then
+	if self._scaleCursor == 1 then
 		if self._nextDynamicUpdate < interval then return end
 		self._nextDynamicUpdate = interval > 0 and (self._nextDynamicUpdate % interval) or 0
 
-		localPos = self:_getLocalPosition()
+		local localPos = self:_getLocalPosition()
 		if not localPos then return end
 
 		if self._CHAMS and self._chamsActive and type(self._CHAMS.stepBudget) == "function" then
 			self._CHAMS.stepBudget(localPos, false)
 		end
 
-		if self._cacheCount <= DYNAMIC_SLICE_SIZE then
+		local lx, ly, lz = localPos.X, localPos.Y, localPos.Z
+		if total <= DYNAMIC_SLICE_SIZE then
 			local prevId = beginElevated()
-			for _, entry in self._playerCache do
-				self:_updateSingleDynamicScale(entry, localPos)
+			for i = 1, total do
+				self:_updateSingleDynamicScale(list[i], lx, ly, lz)
 			end
 			endElevated(prevId)
 			return
 		end
 
-		for _, entry in self._playerCache do
-			queue[#queue + 1] = entry
+		local lastIdx = DYNAMIC_SLICE_SIZE
+		local prevId  = beginElevated()
+		for i = 1, lastIdx do
+			self:_updateSingleDynamicScale(list[i], lx, ly, lz)
 		end
-		total = #queue
-		if total == 0 then return end
-		self._scaleCursor = 1
-	else
-		localPos = self:_getLocalPosition()
-		if not localPos then
-			table.clear(queue)
-			self._scaleCursor = 1
-			return
-		end
+		endElevated(prevId)
+		self._scaleCursor = lastIdx + 1
+		return
 	end
 
-	local startIdx = self._scaleCursor
-	local lastIdx  = math.min(startIdx + DYNAMIC_SLICE_SIZE - 1, total)
+	local localPos = self:_getLocalPosition()
+	if not localPos then
+		self._scaleCursor = 1
+		return
+	end
+
+	local lx, ly, lz = localPos.X, localPos.Y, localPos.Z
+	local startIdx   = self._scaleCursor
+	local lastIdx    = math.min(startIdx + DYNAMIC_SLICE_SIZE - 1, total)
 
 	local prevId = beginElevated()
 	for i = startIdx, lastIdx do
-		self:_updateSingleDynamicScale(queue[i], localPos)
+		self:_updateSingleDynamicScale(list[i], lx, ly, lz)
 	end
 	endElevated(prevId)
 
 	if lastIdx >= total then
-		table.clear(queue)
 		self._scaleCursor = 1
 	else
 		self._scaleCursor = lastIdx + 1
@@ -2135,37 +2098,53 @@ function LimbExtender:_resolveTargetLabel(model)
 	return model.Name
 end
 
+local function syncTogglesInto(dst, s, flags)
+	local hasFlags = type(flags) == "table"
+	dst.Box      = hasFlags and (s.ESP_BOX      and flags.Box)      or false
+	dst.Box3D    = hasFlags and (s.ESP_BOX3D    and flags.Box3D)    or false
+	dst.Tracer   = hasFlags and (s.ESP_TRACER   and flags.Tracer)   or false
+	dst.Skeleton = hasFlags and (s.ESP_SKELETON and flags.Skeleton) or false
+	dst.Health   = hasFlags and (s.ESP_HEALTH   and flags.Health)   or false
+	dst.Label    = hasFlags and (s.ESP_LABEL    and flags.Label)    or false
+end
+
 function LimbExtender:_buildESPConfig()
-	local s = self._settings
-	local textResolver = s.ESP_TEXT_RESOLVER or self._defaultTextResolver
-	return {
-		Color                = s.ESP_COLOR,
-		Box3DColor           = s.ESP_BOX3D_COLOR,
-		HealthColor          = s.ESP_HEALTH_COLOR,
-		EmptyColor           = s.ESP_EMPTY_COLOR,
-		SkeletonColor        = s.ESP_SKELETON_COLOR,
-		TextColor            = s.ESP_TEXT_COLOR,
-		TextSize             = s.ESP_TEXT_SIZE,
-		ShowDistance         = s.ESP_DISTANCE,
-		UseOffscreenPoint    = s.ESP_OFFSCREEN_POINT,
-		FilterLocalCharacter = s.ESP_FILTER_LOCAL,
-		AutoUntrackMissing   = false,
-		LOD = {
-			MaxDistance        = s.ESP_MAX_DISTANCE,
-			NearDistance       = s.ESP_NEAR_DISTANCE,
-			MediumDistance     = s.ESP_MEDIUM_DISTANCE,
-			OcclusionEnabled   = s.ESP_OCCLUSION,
-			OcclusionFrequency = s.ESP_OCCLUSION_FREQUENCY,
-		},
-		Flags = {
-			Near   = applyToggles(s, s.ESP_NEAR_FLAGS),
-			Medium = applyToggles(s, s.ESP_MEDIUM_FLAGS),
-			Far    = applyToggles(s, s.ESP_FAR_FLAGS),
-		},
-		TextResolver = textResolver,
-		CanDraw      = s.ESP_CAN_DRAW,
-		TracerOrigin = s.ESP_TRACER_ORIGIN,
-	}
+	local s   = self._settings
+	local cfg = self._espConfigCache
+	if not cfg then
+		cfg = {
+			AutoUntrackMissing = false,
+			LOD                = {},
+			Flags              = { Near = {}, Medium = {}, Far = {} },
+		}
+		self._espConfigCache = cfg
+	end
+	cfg.Color                = s.ESP_COLOR
+	cfg.Box3DColor           = s.ESP_BOX3D_COLOR
+	cfg.HealthColor          = s.ESP_HEALTH_COLOR
+	cfg.EmptyColor           = s.ESP_EMPTY_COLOR
+	cfg.SkeletonColor        = s.ESP_SKELETON_COLOR
+	cfg.TextColor            = s.ESP_TEXT_COLOR
+	cfg.TextSize             = s.ESP_TEXT_SIZE
+	cfg.ShowDistance         = s.ESP_DISTANCE
+	cfg.UseOffscreenPoint    = s.ESP_OFFSCREEN_POINT
+	cfg.FilterLocalCharacter = s.ESP_FILTER_LOCAL
+	cfg.TextResolver         = s.ESP_TEXT_RESOLVER or self._defaultTextResolver
+	cfg.CanDraw              = s.ESP_CAN_DRAW
+	cfg.HealthResolver       = s.ESP_HEALTH_RESOLVER
+	cfg.TracerOrigin         = s.ESP_TRACER_ORIGIN
+
+	local lod = cfg.LOD
+	lod.MaxDistance        = s.ESP_MAX_DISTANCE
+	lod.NearDistance       = s.ESP_NEAR_DISTANCE
+	lod.MediumDistance     = s.ESP_MEDIUM_DISTANCE
+	lod.OcclusionEnabled   = s.ESP_OCCLUSION
+	lod.OcclusionFrequency = s.ESP_OCCLUSION_FREQUENCY
+
+	syncTogglesInto(cfg.Flags.Near,   s, s.ESP_NEAR_FLAGS)
+	syncTogglesInto(cfg.Flags.Medium, s, s.ESP_MEDIUM_FLAGS)
+	syncTogglesInto(cfg.Flags.Far,    s, s.ESP_FAR_FLAGS)
+	return cfg
 end
 
 function LimbExtender:_buildChamsConfig()
@@ -2182,13 +2161,13 @@ end
 function LimbExtender:_buildManagerConfig()
 	local s   = self._settings
 	local cfg = {
-		ON_CHARACTER_ADDED    = function(player, model) self:_onTargetAdded(player, model) end,
+		ON_CHARACTER_ADDED    = function(player, model, anchor, hum) self:_onTargetAdded(player, model, anchor, hum) end,
 		ON_CHARACTER_REMOVING = function(_, model) self:_onTargetRemoved(model) end,
-		ON_NPC_ADDED          = function(model) self:_onTargetAdded(nil, model) end,
+		ON_NPC_ADDED          = function(model, anchor, hum) self:_onTargetAdded(nil, model, anchor, hum) end,
 		ON_NPC_REMOVING       = function(model) self:_onTargetRemoved(model) end,
 		ON_LIMB_READY         = function(player, model, limb) self:_applyLimbs(player, model, limb) end,
-		ON_LIMB_LOST          = function(player, model, limb, fromDeath) self:_removeLimbs(player, model, limb, fromDeath) end,
-		ON_TARGET_REVIVED     = function(player, model) self:_onTargetRevived(player, model) end,
+		ON_LIMB_LOST          = function(player, model, limb) self:_removeLimbs(player, model, limb) end,
+		ON_TARGET_REVIVED     = function(player, model, anchor, hum) self:_onTargetRevived(player, model, anchor, hum) end,
 	}
 	for key, meta in SCHEMA do
 		if meta.manager then
@@ -2233,13 +2212,20 @@ function LimbExtender.new(userSettings)
 		_dynamicInterval     = resolveUpdateInterval(settings.DYNAMIC_SCALE_UPDATE_RATE),
 		_playerCache         = playerCache,
 		_trackedTargets      = {},
-		_deadTargets         = {},
+		_targetAnchors       = {},
+		_targetHumanoids     = {},
 		_cacheCount          = 0,
+		_cacheList           = {},
+		_cacheIndex          = {},
 		_manager             = nil,
+		_managerModule       = managerModule,
+		_conns               = managerModule.ConnectionManager.new(),
 		_ESP                 = nil,
+		_espConfigCache      = nil,
 		_CHAMS               = nil,
 		_chamsActive         = false,
 		_cachedChamsConfig   = nil,
+		_originProviderFn    = nil,
 		_running             = false,
 		_destroyed           = false,
 		_runId               = 0,
@@ -2256,9 +2242,8 @@ function LimbExtender.new(userSettings)
 		_customSetup         = nil,
 		_customCleanup       = nil,
 		_customDestroy       = nil,
-		_dynamicScaleConn    = nil,
+		_dynamicScaleActive  = false,
 		_nextDynamicUpdate   = 0,
-		_scaleQueue          = {},
 		_scaleCursor         = 1,
 		_lateSweepQueue      = {},
 		_lateSweepActive     = false,
@@ -2267,7 +2252,6 @@ function LimbExtender.new(userSettings)
 		_customLocalChar     = nil,
 		_sampleChar          = nil,
 		_fallbackRefBindable = nil,
-		_mgrRefConn          = nil,
 		ReferenceCharacterChanged = nil,
 		_localChar           = nil,
 		_localHRP            = nil,
@@ -2279,15 +2263,18 @@ function LimbExtender.new(userSettings)
 	self._defaultTextResolver = function(model)
 		return self:_resolveTargetLabel(model)
 	end
+	self._originProviderFn = function()
+		return self:_getLocalPosition()
+	end
 
 	local mgr = managerModule.Manager.new(self:_buildManagerConfig())
 	self._manager = mgr
 
 	if type(mgr.OnReferenceCharacterChanged) == "function" then
 		self.ReferenceCharacterChanged = mgr.ReferenceCharacterChanged
-		self._mgrRefConn = mgr:OnReferenceCharacterChanged(function()
+		self._conns:Connect(mgr.ReferenceCharacterChanged, function()
 			self:_updateLocalCharacter()
-		end)
+		end, "MgrRef")
 	else
 		fallbackRefBindable = Instance.new("BindableEvent")
 		self._fallbackRefBindable      = fallbackRefBindable
@@ -2388,8 +2375,6 @@ function LimbExtender:OnReferenceCharacterChanged(callback)
 	return nil
 end
 
-LimbExtender.OnLocalCharacterChanged = LimbExtender.OnReferenceCharacterChanged
-
 function LimbExtender:Start()
 	if self._destroyed or self._running then return end
 	local prevId  = beginElevated()
@@ -2404,8 +2389,11 @@ function LimbExtender:Start()
 		self._ESP:Start()
 	end
 
-	if self._settings.DYNAMIC_SCALE_ENABLED and not self._dynamicScaleConn then
-		self:SetDynamicScale(true)
+	if self._settings.DYNAMIC_SCALE_ENABLED and not self._dynamicScaleActive then
+		self:_ensureDynamicLoop()
+	end
+	if self._settings.CHAMS and self._CHAMS and type(self._CHAMS.setOriginProvider) == "function" then
+		self._CHAMS.setOriginProvider(self._originProviderFn)
 	end
 
 	self:_runGameScriptIfNeeded()
@@ -2438,6 +2426,9 @@ function LimbExtender:Stop()
 	end
 
 	self:_teardownAllTargets()
+	if self._CHAMS and type(self._CHAMS.setOriginProvider) == "function" then
+		self._CHAMS.setOriginProvider(nil)
+	end
 	endElevated(prevId)
 end
 
@@ -2448,13 +2439,6 @@ function LimbExtender:Toggle(state)
 	else
 		if self._running then self:Stop() else self:Start() end
 	end
-end
-
-function LimbExtender:Restart()
-	if self._destroyed then return end
-	local wasRunning = self._running
-	self:Stop()
-	if wasRunning then self:Start() end
 end
 
 function LimbExtender:SetDynamicScale(enabled, rangeMult)
@@ -2473,21 +2457,24 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 
 	if enabled then
 		local mult = s.DYNAMIC_SCALE_RANGE_MULT or 1.0
-		for _, entry in self._playerCache do
-			recalcEntryDistFields(entry, mult)
+		local list = self._cacheList
+		for i = 1, self._cacheCount do
+			recalcEntryDistFields(list[i], mult)
 		end
 		self:_ensureDynamicLoop()
 	else
-		for _, entry in self._playerCache do
-			local limb = entry.Limb
-			local base = entry.BaseTargetSize
+		local list = self._cacheList
+		for i = 1, self._cacheCount do
+			local entry = list[i]
+			local limb  = entry.Limb
+			local base  = entry.BaseTargetSize
 			if limb and limb.Parent and base then
 				writeLimbSize(entry, limb, base, "max", DYNAMIC_SCALE_STEPS)
 			end
-			entry._maxDistSq  = nil
-			entry._minDistSq  = nil
-			entry._rangeInvSq = nil
-			entry._scaleStep  = nil
+			entry._maxDistSq   = nil
+			entry._minDistSq   = nil
+			entry._rangeInvSq  = nil
+			entry._scaleStep   = nil
 			entry._proxReswept = nil
 		end
 	end
@@ -2551,21 +2538,6 @@ function LimbExtender:Set(key, value)
 		end
 		local prevId = beginElevated()
 		self._manager:Set(meta.manager, s[key])
-		if key == "ALT_RESET_LIMB_ON_DEATH" and not s[key] and next(self._deadTargets) ~= nil then
-			local revived = {}
-			for char in self._deadTargets do
-				revived[#revived + 1] = char
-			end
-			table.clear(self._deadTargets)
-			if self._running then
-				for i = 1, #revived do
-					local char = revived[i]
-					if self._trackedTargets[char] ~= nil and char.Parent then
-						self:_attachVisuals(char)
-					end
-				end
-			end
-		end
 		endElevated(prevId)
 		return
 	elseif kind == "dynamic" then
@@ -2573,8 +2545,9 @@ function LimbExtender:Set(key, value)
 			local mult = tonumber(value) or 1.0
 			s[key] = mult
 			if s.DYNAMIC_SCALE_ENABLED then
-				for _, entry in self._playerCache do
-					recalcEntryDistFields(entry, mult)
+				local list = self._cacheList
+				for i = 1, self._cacheCount do
+					recalcEntryDistFields(list[i], mult)
 				end
 				self._nextDynamicUpdate = self._dynamicInterval
 			end
@@ -2641,6 +2614,30 @@ function LimbExtender:UnregisterPlayerCharacter(player, model)
 	endElevated(prevId)
 end
 
+function LimbExtender:NewConnectionManager()
+	local mod = self._managerModule
+	if mod and mod.ConnectionManager then
+		return mod.ConnectionManager.new()
+	end
+	return nil
+end
+
+function LimbExtender:NormalizeDirectoryPath(path)
+	local mod = self._managerModule
+	if mod and type(mod.normalizeDirectoryPath) == "function" then
+		return mod.normalizeDirectoryPath(path)
+	end
+	return tostring(path or "")
+end
+
+function LimbExtender:IsLiveInstance(inst)
+	local mod = self._managerModule
+	if mod and type(mod.isLiveInstance) == "function" then
+		return mod.isLiveInstance(inst)
+	end
+	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
+end
+
 function LimbExtender:Destroy()
 	if self._destroyed then return end
 	self:Stop()
@@ -2650,9 +2647,8 @@ function LimbExtender:Destroy()
 	if type(self._customDestroy) == "function" then
 		pcall(self._customDestroy, self)
 	end
-	if self._mgrRefConn then
-		self._mgrRefConn:Disconnect()
-		self._mgrRefConn = nil
+	if self._conns then
+		self._conns:Destroy()
 	end
 	if self._fallbackRefBindable then
 		self._fallbackRefBindable:Destroy()
@@ -2660,8 +2656,13 @@ function LimbExtender:Destroy()
 	end
 	self.ReferenceCharacterChanged = nil
 
-	if self._CHAMS and self._chamsActive and type(self._CHAMS.removeSource) == "function" then
-		self._CHAMS.removeSource(self._chamsSourceKey)
+	if self._CHAMS then
+		if type(self._CHAMS.setOriginProvider) == "function" then
+			self._CHAMS.setOriginProvider(nil)
+		end
+		if self._chamsActive and type(self._CHAMS.removeSource) == "function" then
+			self._CHAMS.removeSource(self._chamsSourceKey)
+		end
 	end
 	self._cachedChamsConfig = nil
 	self._CHAMS             = nil
