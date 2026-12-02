@@ -5,8 +5,12 @@ local Workspace = cloneref(game:GetService("Workspace"))
 
 local MAX_ACTIVE_HIGHLIGHTS = 31
 local MAX_POOL_SIZE         = 32
-local BUDGET_POLL_INTERVAL  = 0.25
-local BUDGET_MIN_STEP_DT    = 0.10
+local BUDGET_POLL_INTERVAL  = 0.15
+local BUDGET_MIN_STEP_DT    = 0.08
+local SCREEN_MARGIN_FRAC    = 0.15
+
+local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
+local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
 
 local ROOT_NAMES = {
 	"HumanoidRootPart",
@@ -58,6 +62,7 @@ local originProvider       = nil
 
 local scratchTopDatas      = {}
 local scratchTopDists      = {}
+local scratchTopTiers      = {}
 local scratchRelease       = {}
 local scratchRemoveTargets = {}
 
@@ -144,7 +149,7 @@ local function nextOrder()
 	return orderCounter
 end
 
-local function acquireHighlight(properties)
+local function acquireHighlight(character, properties)
 	local highlight = nil
 	while #highlightPool > 0 do
 		local idx = #highlightPool
@@ -320,7 +325,7 @@ local function syncCharacterHighlightInstance(character, data)
 			setInBudget(data, false)
 			return
 		end
-		data.highlight     = acquireHighlight(best.props)
+		data.highlight     = acquireHighlight(character, best.props)
 		data.appliedSource = best
 	else
 		local shadow = highlightShadow[hl]
@@ -386,6 +391,8 @@ function Chams.stepBudget(originPos, force)
 	end
 	lastBudgetStepClock = now
 
+	local cam = Workspace.CurrentCamera
+
 	if not originPos and originProvider then
 		local ok, provided = pcall(originProvider)
 		if ok and typeof(provided) == "Vector3" then
@@ -393,16 +400,42 @@ function Chams.stepBudget(originPos, force)
 		end
 	end
 	if not originPos then
-		local cam = Workspace.CurrentCamera
 		originPos = cam and cam.CFrame.Position or nil
 	end
 	if not originPos then return end
 
+	local cx, cy, cz, r00, r01, r02, r10, r11, r12, r20, r21, r22
+	local halfWX, halfHY, focal, minSX, maxSX, minSY, maxSY
+	if cam then
+		cx, cy, cz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cam.CFrame:GetComponents()
+		local vp      = cam.ViewportSize
+		local vpX     = vp.X
+		local vpY     = vp.Y
+		halfWX        = vpX * 0.5
+		halfHY        = vpY * 0.5
+		local fov     = cam.FieldOfView or 70
+		local fovMode = cam.FieldOfViewMode
+		local halfTan = math.tan(math.rad(math.clamp(fov, 1, 179) * 0.5))
+		local refAxis = vpY
+		if fovMode == FOV_DIAGONAL then
+			refAxis = math.sqrt(vpX * vpX + vpY * vpY)
+		elseif fovMode == FOV_MAX_AXIS then
+			refAxis = math.max(vpX, vpY)
+		end
+		focal = halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
+		local marginX = vpX * SCREEN_MARGIN_FRAC
+		local marginY = vpY * SCREEN_MARGIN_FRAC
+		minSX, maxSX = -marginX, vpX + marginX
+		minSY, maxSY = -marginY, vpY + marginY
+	end
+
 	local ox, oy, oz = originPos.X, originPos.Y, originPos.Z
 	local topDatas   = scratchTopDatas
 	local topDists   = scratchTopDists
+	local topTiers   = scratchTopTiers
 	local topCount   = 0
 	local maxIdx     = 1
+	local maxTier    = -1
 	local maxDist    = -1
 
 	for i = 1, entryCount do
@@ -410,33 +443,56 @@ function Chams.stepBudget(originPos, force)
 		local character = data.character
 		if data.wanted and character.Parent ~= nil then
 			local pos = resolveModelRootPos(character, data)
-			local dSq
+			local dSq, tier
 			if pos then
 				local dx = pos.X - ox
 				local dy = pos.Y - oy
 				local dz = pos.Z - oz
 				dSq = dx * dx + dy * dy + dz * dz
+				if cam then
+					local cdx   = pos.X - cx
+					local cdy   = pos.Y - cy
+					local cdz   = pos.Z - cz
+					local depth = -(cdx * r02 + cdy * r12 + cdz * r22)
+					if depth > 0 then
+						local scale = focal / depth
+						local sx    = halfWX + (cdx * r00 + cdy * r10 + cdz * r20) * scale
+						local sy    = halfHY - (cdx * r01 + cdy * r11 + cdz * r21) * scale
+						tier = (sx >= minSX and sx <= maxSX and sy >= minSY and sy <= maxSY) and 0 or 1
+					else
+						tier = 1
+					end
+				else
+					tier = 0
+				end
 			else
-				dSq = math.huge
+				dSq  = math.huge
+				tier = 1
 			end
 
 			if topCount < MAX_ACTIVE_HIGHLIGHTS then
 				topCount = topCount + 1
 				topDatas[topCount] = data
 				topDists[topCount] = dSq
-				if dSq > maxDist then
+				topTiers[topCount] = tier
+				if tier > maxTier or (tier == maxTier and dSq > maxDist) then
+					maxTier = tier
 					maxDist = dSq
 					maxIdx  = topCount
 				end
-			elseif dSq < maxDist then
+			elseif tier < maxTier or (tier == maxTier and dSq < maxDist) then
 				topDatas[maxIdx] = data
 				topDists[maxIdx] = dSq
+				topTiers[maxIdx] = tier
+				maxTier = topTiers[1]
 				maxDist = topDists[1]
 				maxIdx  = 1
 				for j = 2, MAX_ACTIVE_HIGHLIGHTS do
-					local di = topDists[j]
-					if di > maxDist then
-						maxDist = di
+					local tj = topTiers[j]
+					local dj = topDists[j]
+					if tj > maxTier or (tj == maxTier and dj > maxDist) then
+						maxTier = tj
+						maxDist = dj
 						maxIdx  = j
 					end
 				end
@@ -474,6 +530,7 @@ function Chams.stepBudget(originPos, force)
 		local d = topDatas[i]
 		topDatas[i] = nil
 		topDists[i] = nil
+		topTiers[i] = nil
 		d._markKeep = nil
 		if d.wanted then
 			if not (d.inBudget and d.highlight and d.highlight.Parent ~= nil and d.appliedSource == d.bestSource) then
@@ -499,8 +556,9 @@ local function recomputeVisibility(character)
 		best, bestKey = getBestSource(data.sources)
 	end
 
-	local wasWanted = data.wanted
-	local nowWanted = best ~= nil
+	local wasWanted   = data.wanted
+	local wasInBudget = data.inBudget
+	local nowWanted   = best ~= nil
 
 	data.bestSource = best
 	data.bestKey    = bestKey
@@ -523,8 +581,14 @@ local function recomputeVisibility(character)
 
 	syncCharacterHighlightInstance(character, data)
 
-	if wasWanted and not nowWanted and totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
-		promoteAllWithinCap()
+	if wasWanted and not nowWanted then
+		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
+			promoteAllWithinCap()
+		elseif wasInBudget then
+			Chams.stepBudget(nil, false)
+		end
+	elseif not wasWanted and nowWanted and totalWantedCount > MAX_ACTIVE_HIGHLIGHTS then
+		Chams.stepBudget(nil, false)
 	end
 end
 
@@ -631,6 +695,7 @@ function Chams.addHighlight(character, sourceKey, properties, priority, skipWatc
 end
 
 local function teardownEntry(character, data)
+	local wasInBudget = data.inBudget
 	if data.wanted and totalWantedCount > 0 then
 		totalWantedCount = totalWantedCount - 1
 	end
@@ -649,6 +714,8 @@ local function teardownEntry(character, data)
 
 	if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
 		promoteAllWithinCap()
+	elseif wasInBudget then
+		Chams.stepBudget(nil, false)
 	end
 end
 
