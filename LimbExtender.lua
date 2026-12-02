@@ -190,9 +190,10 @@ local ESP_DIRECT_KEY_MAP = {
 	ESP_SKELETON_COLOR  = "SkeletonColor",
 	ESP_TEXT_COLOR      = "TextColor",
 	ESP_TEXT_SIZE       = "TextSize",
-	ESP_DISTANCE        = "ShowDistance",
-	ESP_OFFSCREEN_POINT = "UseOffscreenPoint",
-	ESP_FILTER_LOCAL    = "FilterLocalCharacter",
+	ESP_DISTANCE               = "ShowDistance",
+	ESP_OFFSCREEN_POINT        = "UseOffscreenPoint",
+	ESP_OFFSCREEN_MAX_DISTANCE = "OffscreenMaxDistance",
+	ESP_FILTER_LOCAL           = "FilterLocalCharacter",
 	ESP_TRACER_ORIGIN   = "TracerOrigin",
 	ESP_CAN_DRAW        = "CanDraw",
 	ESP_HEALTH_RESOLVER = "HealthResolver",
@@ -348,6 +349,7 @@ local SCHEMA = {
 	ESP_TEXT_COLOR             = { default = Color3.fromRGB(255, 255, 255),   kind = "esp" },
 	ESP_TEXT_SIZE              = { default = 16,                              kind = "esp" },
 	ESP_OFFSCREEN_POINT        = { default = true,                            kind = "esp" },
+	ESP_OFFSCREEN_MAX_DISTANCE = { default = 500,                             kind = "esp" },
 	ESP_FILTER_LOCAL           = { default = true,                            kind = "esp" },
 	ESP_MAX_DISTANCE           = { default = 500,                             kind = "esp" },
 	ESP_NEAR_DISTANCE          = { default = 100,                             kind = "esp" },
@@ -2115,6 +2117,7 @@ function LimbExtender:_buildESPConfig()
 	cfg.TextSize             = s.ESP_TEXT_SIZE
 	cfg.ShowDistance         = s.ESP_DISTANCE
 	cfg.UseOffscreenPoint    = s.ESP_OFFSCREEN_POINT
+	cfg.OffscreenMaxDistance = s.ESP_OFFSCREEN_MAX_DISTANCE
 	cfg.FilterLocalCharacter = s.ESP_FILTER_LOCAL
 	cfg.TextResolver         = s.ESP_TEXT_RESOLVER or self._defaultTextResolver
 	cfg.CanDraw              = s.ESP_CAN_DRAW
