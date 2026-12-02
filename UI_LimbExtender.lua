@@ -114,10 +114,61 @@ local okBoot, bootErr = pcall(function()
 		return 2
 	end
 
+	local bootHttpGet = (function()
+		local ok, fn = pcall(function() return game.HttpGet end)
+		return (ok and type(fn) == "function") and fn or nil
+	end)()
+
+	local httpRequestFn = (function()
+		local candidates = {
+			request,
+			http_request,
+			type(http) == "table" and http.request or nil,
+			type(syn) == "table" and syn.request or nil,
+			type(fluxus) == "table" and fluxus.request or nil,
+		}
+		for i = 1, #candidates do
+			if type(candidates[i]) == "function" then
+				return candidates[i]
+			end
+		end
+		return nil
+	end)()
+
+	local function safeHttpGet(url)
+		if type(url) ~= "string" or url == "" then return nil end
+
+		local okNamecall, resNamecall = pcall(function()
+			return game:HttpGet(url)
+		end)
+		if okNamecall and type(resNamecall) == "string" and resNamecall ~= "" then
+			return resNamecall
+		end
+
+		if bootHttpGet then
+			local okCached, resCached = pcall(bootHttpGet, game, url)
+			if okCached and type(resCached) == "string" and resCached ~= "" then
+				return resCached
+			end
+		end
+
+		if httpRequestFn then
+			local okReq, resp = pcall(httpRequestFn, { Url = url, Method = "GET" })
+			if okReq and type(resp) == "table" and type(resp.Body) == "string" and resp.Body ~= "" then
+				local statusOk = (resp.Success ~= false) and (not resp.StatusCode or (resp.StatusCode >= 200 and resp.StatusCode < 300))
+				if statusOk then
+					return resp.Body
+				end
+			end
+		end
+
+		return nil
+	end
+
 	local function fetchUrlList(urls)
 		for i = 1, #urls do
-			local ok, result = pcall(game.HttpGet, game, urls[i])
-			if ok and type(result) == "string" and result ~= "" then
+			local result = safeHttpGet(urls[i])
+			if result then
 				return result
 			end
 		end
@@ -134,8 +185,8 @@ local okBoot, bootErr = pcall(function()
 
 	local function fetchLuaSource(urls)
 		for i = 1, #urls do
-			local ok, source = pcall(game.HttpGet, game, urls[i])
-			if ok then
+			local source = safeHttpGet(urls[i])
+			if source then
 				local fn = compileLua(source)
 				if fn then
 					return source, fn
@@ -154,8 +205,8 @@ local okBoot, bootErr = pcall(function()
 
 	local function safeLoadString(urls)
 		for i = 1, #urls do
-			local okFetch, source = pcall(game.HttpGet, game, urls[i])
-			if okFetch then
+			local source = safeHttpGet(urls[i])
+			if source then
 				local result = compileAndRun(source)
 				if result then
 					return result
@@ -226,6 +277,11 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	if not uiLE.le then return end
+
+	if type(uiLE._stopSwitchWorker) == "function" then
+		pcall(uiLE._stopSwitchWorker)
+		uiLE._stopSwitchWorker = nil
+	end
 
 	if type(uiLE._cleanupScanners) == "function" then
 		uiLE._cleanupScanners()
@@ -703,6 +759,10 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	local function unloadAll()
+		if type(uiLE._stopSwitchWorker) == "function" then
+			pcall(uiLE._stopSwitchWorker)
+			uiLE._stopSwitchWorker = nil
+		end
 		if type(uiLE._cleanupScanners) == "function" then
 			uiLE._cleanupScanners()
 			uiLE._cleanupScanners = nil
@@ -990,36 +1050,76 @@ local okBoot, bootErr = pcall(function()
 		{ name = "Label",      field = "Label"    },
 	}
 
-	local uiBuilding = false
+	local function notifyActiveUI(title, content, duration, useToast)
+		local active = uiLE.ActiveUI
+		local lib    = uiLE.uilibray
+		if not active then return end
+		if active.version == 1 then
+			if lib and type(lib.Notify) == "function" then
+				pcall(lib.Notify, lib, {
+					Title    = title,
+					Content  = content,
+					Duration = duration or 4,
+				})
+			end
+		else
+			local w = active.Window
+			if not w or w.unloaded then return end
+			if useToast and type(w.Toast) == "function" then
+				pcall(w.Toast, w, {
+					title    = title,
+					subtitle = content,
+					duration = duration or 3.5,
+				})
+			elseif type(w.Notify) == "function" then
+				pcall(w.Notify, w, {
+					title    = title,
+					content  = content,
+					duration = duration or 4,
+				})
+			end
+		end
+	end
 
-	local function BuildUI(version)
+	local uiBuilding = false
+	local requestUISwitch
+
+	local function BuildUI(version, isSwitch)
 		if uiBuilding then return end
 		uiBuilding = true
 
 		local okBuild, buildErr = pcall(function()
+			local libURL = version == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
+			local libFn  = prefetchedLibFns[version]
+			if not libFn then
+				local _, fn = fetchLuaSource({ libURL })
+				if fn then
+					prefetchedLibFns[version] = fn
+					libFn = fn
+				end
+			end
+			if not libFn then
+				notifyActiveUI("UI Switch Failed", "Could not load Rayfield Gen " .. tostring(version), 5, false)
+				return
+			end
+
 			destroyActiveUI()
 
 			saveUIVersion(version)
 			uiLE.uiVersion = version
 
-			globalEnv.RAYFIELD_SECURE   = true
-			globalEnv.RAYFIELD_ASSET_ID = 84895246331982
-
-			local libURL   = version == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
-			local cachedFn = prefetchedLibFns[version]
-			if cachedFn then
-				prefetchedLibFns[version] = nil
-				local okRun, res = pcall(cachedFn)
-				uiLE.uilibray = okRun and res or nil
-			else
-				uiLE.uilibray = nil
+			globalEnv.RAYFIELD_SECURE = true
+			if version == 1 then
+				globalEnv.RAYFIELD_ASSET_ID = 84895246331982
 			end
-			if not uiLE.uilibray then
-				uiLE.uilibray = safeLoadString({ libURL })
-			end
-			if not uiLE.uilibray then return end
 
-			local Rayfield = uiLE.uilibray
+			local okRun, lib = pcall(libFn)
+			if not (okRun and lib) then
+				error("Failed to initialize Rayfield Gen " .. tostring(version))
+			end
+			uiLE.uilibray = lib
+
+			local Rayfield = lib
 
 			local Window
 			if version == 1 then
@@ -1041,6 +1141,7 @@ local okBoot, bootErr = pcall(function()
 					name          = "AXIOS",
 					subtitle      = LOADING_SUBTITLES[math.random(#LOADING_SUBTITLES)],
 					theme         = "default",
+					sidebarLayout = true,
 					configuration = {
 						autoSave     = true,
 						autoLoad     = true,
@@ -1068,7 +1169,17 @@ local okBoot, bootErr = pcall(function()
 				end
 			end
 
-			local function createToggle(tab, name, flag, default, customCallback)
+			local function createDivider(tab, text)
+				if version == 1 then
+					if type(tab.CreateDivider) == "function" then
+						pcall(tab.CreateDivider, tab)
+					end
+				elseif type(tab.CreateDivider) == "function" then
+					pcall(tab.CreateDivider, tab, { text = text })
+				end
+			end
+
+			local function createToggle(tab, name, flag, default, customCallback, description)
 				local saved = ctrl:Get(flag)
 				local value = default == true
 				if saved ~= nil then
@@ -1084,15 +1195,16 @@ local okBoot, bootErr = pcall(function()
 					})
 				else
 					return tab:CreateToggle({
-						name     = name,
-						flag     = flag,
-						value    = value,
-						callback = callbackFn,
+						name        = name,
+						description = description,
+						flag        = flag,
+						value       = value,
+						callback    = callbackFn,
 					})
 				end
 			end
 
-			local function createSlider(tab, name, flag, range, increment, suffix, default)
+			local function createSlider(tab, name, flag, range, increment, suffix, default, description)
 				local saved = ctrl:Get(flag)
 				local value = saved
 				if value == nil then
@@ -1110,18 +1222,19 @@ local okBoot, bootErr = pcall(function()
 					})
 				else
 					return tab:CreateSlider({
-						name      = name,
-						flag      = flag,
-						value     = value,
-						range     = range,
-						increment = increment,
-						suffix    = suffix or "",
-						callback  = function(v) ctrl:Set(flag, v) end,
+						name        = name,
+						description = description,
+						flag        = flag,
+						value       = value,
+						range       = range,
+						increment   = increment,
+						suffix      = suffix or "",
+						callback    = function(v) ctrl:Set(flag, v) end,
 					})
 				end
 			end
 
-			local function createColorPicker(tab, name, flag)
+			local function createColorPicker(tab, name, flag, description)
 				local color = ctrl:Get(flag) or Color3.new(1, 1, 1)
 				if version == 1 then
 					return tab:CreateColorPicker({
@@ -1132,15 +1245,16 @@ local okBoot, bootErr = pcall(function()
 					})
 				else
 					return tab:CreateColorPicker({
-						name     = name,
-						flag     = flag,
-						value    = color,
-						callback = function(v) ctrl:Set(flag, v) end,
+						name        = name,
+						description = description,
+						flag        = flag,
+						color       = color,
+						callback    = function(v) ctrl:Set(flag, v) end,
 					})
 				end
 			end
 
-			local function createKeybind(tab, name, flag, defaultKey, callback)
+			local function createKeybind(tab, name, flag, defaultKey, callback, description)
 				if version == 1 then
 					return tab:CreateKeybind({
 						Name           = name,
@@ -1151,16 +1265,17 @@ local okBoot, bootErr = pcall(function()
 					})
 				else
 					return tab:CreateKeybind({
-						name           = name,
-						flag           = flag,
-						value          = Enum.KeyCode[defaultKey] or Enum.KeyCode.L,
-						holdToInteract = false,
-						callback       = callback,
+						name        = name,
+						description = description,
+						flag        = flag,
+						value       = Enum.KeyCode[defaultKey] or Enum.KeyCode.L,
+						hold        = false,
+						callback    = callback,
 					})
 				end
 			end
 
-			local function createDropdown(tab, name, flag, options, defaultOption, multi, callback, placeholder)
+			local function createDropdown(tab, name, flag, options, defaultOption, multi, callback, placeholder, description)
 				local wrappedCb = multi
 					and function(sel) callback(normalizeMultiSelection(sel, placeholder)) end
 					or  function(sel) callback(normalizeSingleSelection(sel)) end
@@ -1177,6 +1292,7 @@ local okBoot, bootErr = pcall(function()
 				else
 					return tab:CreateDropdown({
 						name        = name,
+						description = description,
 						flag        = flag,
 						options     = options,
 						value       = defaultOption,
@@ -1186,23 +1302,44 @@ local okBoot, bootErr = pcall(function()
 				end
 			end
 
-			local function createButton(tab, name, callback)
+			local function createButton(tab, name, callback, description)
 				if version == 1 then
 					return tab:CreateButton({ Name = name, Callback = callback })
 				else
-					return tab:CreateButton({ name = name, callback = callback })
+					return tab:CreateButton({ name = name, description = description, callback = callback })
+				end
+			end
+
+			local function createButtonRow(tab, buttons)
+				if version == 2 and type(tab.CreateGroup) == "function" then
+					local okGrp, grp = pcall(tab.CreateGroup, tab, { direction = "row" })
+					if okGrp and grp and type(grp.CreateButton) == "function" then
+						for i = 1, #buttons do
+							local b = buttons[i]
+							grp:CreateButton({
+								name        = b.name,
+								description = b.description,
+								callback    = b.callback,
+							})
+						end
+						return
+					end
+				end
+				for i = 1, #buttons do
+					local b = buttons[i]
+					createButton(tab, b.name, b.callback, b.description)
 				end
 			end
 
 			local function createParagraph(tab, title, content)
 				if version == 1 then
 					tab:CreateParagraph({ Title = title, Content = content })
-				elseif type(tab.CreateParagraph) == "function" then
-					pcall(tab.CreateParagraph, tab, { name = title, content = content })
+				elseif type(tab.CreateText) == "function" then
+					pcall(tab.CreateText, tab, { name = title, text = content })
 				end
 			end
 
-			local function createInput(tab, name, flag, placeholder, currentValue, callback)
+			local function createInput(tab, name, flag, placeholder, currentValue, callback, description)
 				if type(tab.CreateInput) ~= "function" then return nil end
 				if version == 1 then
 					local ok, w = pcall(tab.CreateInput, tab, {
@@ -1217,6 +1354,7 @@ local okBoot, bootErr = pcall(function()
 				else
 					local ok, w = pcall(tab.CreateInput, tab, {
 						name        = name,
+						description = description,
 						flag        = flag,
 						value       = currentValue or "",
 						placeholder = placeholder or "",
@@ -1281,11 +1419,22 @@ local okBoot, bootErr = pcall(function()
 			end)
 
 			local switchLabel = version == 1 and "Switch to Gen2 UI" or "Switch to Gen1 UI"
-			createButton(Tabs.General, switchLabel, function()
-				BuildUI(version == 1 and 2 or 1)
-			end)
-
-			createButton(Tabs.General, "Unload AXIOS", unloadAll)
+			createButtonRow(Tabs.General, {
+				{
+					name        = switchLabel,
+					description = "Swap between Rayfield Gen1 and Gen2 without losing controller state",
+					callback    = function()
+						requestUISwitch(version == 1 and 2 or 1)
+					end,
+				},
+				{
+					name        = "Unload AXIOS",
+					description = "Tear down UI, scanners, and controller cleanly",
+					callback    = function()
+						task.defer(unloadAll)
+					end,
+				},
+			})
 
 			createSection(Tabs.Targeting, "Target Selection")
 			createToggle(Tabs.Targeting, "Players", "PLAYER_ENABLED", true)
@@ -1307,7 +1456,7 @@ local okBoot, bootErr = pcall(function()
 			end
 			createDropdown(Tabs.Targeting, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
 				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
-			end)
+			end, nil, "Choose whether dead targets are detected via Health == 0 or Humanoid.Died")
 
 			local teamModeOptions  = {}
 			local teamOptionToMode = {}
@@ -1324,7 +1473,7 @@ local okBoot, bootErr = pcall(function()
 
 			createDropdown(Tabs.Targeting, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
 				ctrl:Set("TEAM_MODE", teamOptionToMode[selected] or "none")
-			end)
+			end, nil, "Filter targets by team relation, whitelist, or blacklist")
 
 			createSection(Tabs.Targeting, "Limb Focus")
 			local currentTargetLimb = ctrl:Get("TARGET_LIMB") or "Head"
@@ -1406,11 +1555,11 @@ local okBoot, bootErr = pcall(function()
 			createInput(Tabs.Targeting, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
 				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
 				ctrl:Set("NAME_PATTERN", trimmed ~= "" and trimmed or nil)
-			end)
+			end, "Lua pattern matched against Player.Name; leave empty to match all")
 			createInput(Tabs.Targeting, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
 				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
 				ctrl:Set("DISPLAY_NAME_PATTERN", trimmed ~= "" and trimmed or nil)
-			end)
+			end, "Lua pattern matched against Player.DisplayName; leave empty to match all")
 
 			createSection(Tabs.Targeting, "NPC Directories")
 			local NO_DIRS_PLACEHOLDER = "(workspace fallback)"
@@ -1441,27 +1590,40 @@ local okBoot, bootErr = pcall(function()
 				if norm ~= "" and type(ctrl.AddDirectory) == "function" then
 					ctrl:AddDirectory(norm)
 					safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+					notifyActiveUI("NPC Directory", "Added " .. norm, 3, true)
 				end
-			end)
+			end, "Dot-separated path to an NPC container (e.g. Workspace.NPCs)")
 
-			createButton(Tabs.Targeting, "Remove Selected Directories", function()
-				if type(ctrl.RemoveDirectory) ~= "function" or #selectedNpcDirs == 0 then return end
-				for i = 1, #selectedNpcDirs do
-					ctrl:RemoveDirectory(selectedNpcDirs[i])
-				end
-				table.clear(selectedNpcDirs)
-				safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
-			end)
-
-			createButton(Tabs.Targeting, "Clear Custom Directories", function()
-				if type(ctrl.RemoveDirectory) ~= "function" then return end
-				local dirs = getStringDirectories()
-				for i = 1, #dirs do
-					ctrl:RemoveDirectory(dirs[i])
-				end
-				table.clear(selectedNpcDirs)
-				safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
-			end)
+			createButtonRow(Tabs.Targeting, {
+				{
+					name        = "Remove Selected Directories",
+					description = "Remove checked folders from NPC scan list",
+					callback    = function()
+						if type(ctrl.RemoveDirectory) ~= "function" or #selectedNpcDirs == 0 then return end
+						local count = #selectedNpcDirs
+						for i = 1, count do
+							ctrl:RemoveDirectory(selectedNpcDirs[i])
+						end
+						table.clear(selectedNpcDirs)
+						safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+						notifyActiveUI("NPC Directory", "Removed " .. tostring(count) .. " directory(s)", 3, true)
+					end,
+				},
+				{
+					name        = "Clear Custom Directories",
+					description = "Reset NPC scan list back to workspace fallback",
+					callback    = function()
+						if type(ctrl.RemoveDirectory) ~= "function" then return end
+						local dirs = getStringDirectories()
+						for i = 1, #dirs do
+							ctrl:RemoveDirectory(dirs[i])
+						end
+						table.clear(selectedNpcDirs)
+						safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+						notifyActiveUI("NPC Directory", "Cleared custom NPC directories", 3, true)
+					end,
+				},
+			})
 
 			createSection(Tabs.Appearance, "Limb Properties")
 			createToggle(Tabs.Appearance, "Limb Collisions", "LIMB_CAN_COLLIDE", false)
@@ -1471,7 +1633,7 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.Appearance, "Chams")
 			createToggle(Tabs.Appearance, "Chams Enabled", "CHAMS", false)
-			createToggle(Tabs.Appearance, "Always On Top", "CHAMS_OCCLUSION", false)
+			createToggle(Tabs.Appearance, "Always On Top", "CHAMS_OCCLUSION", false, nil, "Render chams highlights through walls and geometry")
 
 			if version == 1 then
 				createColorPicker(Tabs.Appearance, "Fill Color", "CHAMS_FILL_COLOR")
@@ -1487,11 +1649,12 @@ local okBoot, bootErr = pcall(function()
 				local defaultOutlineAlpha = 1 - (savedOutlineTrans ~= nil and savedOutlineTrans or 0.5)
 
 				Tabs.Appearance:CreateColorPicker({
-					name     = "Fill Color",
-					flag     = "CHAMS_FILL_COLOR",
-					value    = savedFillColor,
-					alpha    = defaultFillAlpha,
-					callback = function(color, alpha)
+					name        = "Fill Color",
+					description = "Highlight fill tint and opacity",
+					flag        = "CHAMS_FILL_COLOR",
+					color       = savedFillColor,
+					alpha       = defaultFillAlpha,
+					callback    = function(color, alpha)
 						if typeof(color) == "Color3" then
 							ctrl:Set("CHAMS_FILL_COLOR", color)
 						end
@@ -1502,11 +1665,12 @@ local okBoot, bootErr = pcall(function()
 				})
 
 				Tabs.Appearance:CreateColorPicker({
-					name     = "Outline Color",
-					flag     = "CHAMS_OUTLINE_COLOR",
-					value    = savedOutlineColor,
-					alpha    = defaultOutlineAlpha,
-					callback = function(color, alpha)
+					name        = "Outline Color",
+					description = "Highlight outline tint and opacity",
+					flag        = "CHAMS_OUTLINE_COLOR",
+					color       = savedOutlineColor,
+					alpha       = defaultOutlineAlpha,
+					callback    = function(color, alpha)
 						if typeof(color) == "Color3" then
 							ctrl:Set("CHAMS_OUTLINE_COLOR", color)
 						end
@@ -1517,10 +1681,11 @@ local okBoot, bootErr = pcall(function()
 				})
 			end
 
+			createDivider(Tabs.Appearance, "Scaling")
 			createSection(Tabs.Appearance, "Proximity Shrink")
-			createToggle(Tabs.Appearance, "Shrink Enabled", "DYNAMIC_SCALE_ENABLED", true)
-			createSlider(Tabs.Appearance, "Shrink Range", "DYNAMIC_SCALE_RANGE_MULT", { 0.2, 5 }, 0.1, "x", 1.5)
-			createSlider(Tabs.Appearance, "Update Rate", "DYNAMIC_SCALE_UPDATE_RATE", { 5, 60 }, 1, "Hz", 8)
+			createToggle(Tabs.Appearance, "Shrink Enabled", "DYNAMIC_SCALE_ENABLED", true, nil, "Automatically scale down extended limbs when targets get close")
+			createSlider(Tabs.Appearance, "Shrink Range", "DYNAMIC_SCALE_RANGE_MULT", { 0.2, 5 }, 0.1, "x", 1.5, "Multiplier on limb size controlling when shrink begins")
+			createSlider(Tabs.Appearance, "Update Rate", "DYNAMIC_SCALE_UPDATE_RATE", { 5, 60 }, 1, "Hz", 8, "How often proximity scaling recalculates per second")
 
 			if isPC then
 				createSection(Tabs.ESP, "General")
@@ -1562,9 +1727,10 @@ local okBoot, bootErr = pcall(function()
 					"Between Near and Medium uses the Medium set. " ..
 					"Beyond Medium up to Max Distance uses the Far set. " ..
 					"Configure each set in the sections below.")
-				createSlider(Tabs.ESP, "Near Distance", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100)
-				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250)
-				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500)
+				createSlider(Tabs.ESP, "Near Distance", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set")
+				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250, "Max studs for the Medium LOD feature set")
+				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500, "Hard cutoff beyond which ESP stops rendering")
+				createDivider(Tabs.ESP, "LOD Tiers")
 
 				for i = 1, #LOD_TIERS do
 					local tier      = LOD_TIERS[i]
@@ -1588,14 +1754,13 @@ local okBoot, bootErr = pcall(function()
 				end
 
 				createSection(Tabs.ESP, "Performance")
-				createToggle(Tabs.ESP, "Occlusion Checking", "ESP_OCCLUSION", false)
-				createSlider(Tabs.ESP, "Occlusion Frequency", "ESP_OCCLUSION_FREQUENCY", { 1, 20 }, 1, "frames", 4)
+				createToggle(Tabs.ESP, "Occlusion Checking", "ESP_OCCLUSION", false, nil, "Raycast visibility checks to dim or hide occluded targets")
+				createSlider(Tabs.ESP, "Occlusion Frequency", "ESP_OCCLUSION_FREQUENCY", { 1, 20 }, 1, "frames", 4, "Frames between raycast occlusion updates (higher = faster)")
 			end
 
 			if version == 1 then
-				Rayfield:LoadConfiguration()
+				pcall(Rayfield.LoadConfiguration, Rayfield)
 			else
-				Window:Load()
 				local ch = ensureChangelogHelper()
 				ch.reset()
 				loadRemoteChangelogs()
@@ -1606,6 +1771,44 @@ local okBoot, bootErr = pcall(function()
 		uiBuilding = false
 		if not okBuild then
 			warn("[AXIOS UI] BuildUI failed: " .. tostring(buildErr))
+			notifyActiveUI("AXIOS UI Error", tostring(buildErr), 5, false)
+		elseif isSwitch then
+			notifyActiveUI("AXIOS UI", "Switched to Rayfield Gen " .. tostring(version), 3, true)
+		end
+	end
+
+	do
+		local switchWorkerAlive    = true
+		local pendingSwitchVersion = nil
+		local switchWorkerThread   = coroutine.create(function()
+			while switchWorkerAlive do
+				local target = pendingSwitchVersion
+				pendingSwitchVersion = nil
+				if target ~= nil then
+					BuildUI(target, true)
+				else
+					coroutine.yield()
+				end
+			end
+		end)
+		coroutine.resume(switchWorkerThread)
+
+		requestUISwitch = function(targetVersion)
+			if not switchWorkerAlive then return end
+			pendingSwitchVersion = targetVersion
+			task.defer(function()
+				if switchWorkerAlive and coroutine.status(switchWorkerThread) == "suspended" then
+					task.spawn(switchWorkerThread)
+				end
+			end)
+		end
+
+		uiLE._stopSwitchWorker = function()
+			switchWorkerAlive    = false
+			pendingSwitchVersion = nil
+			if coroutine.status(switchWorkerThread) == "suspended" then
+				pcall(coroutine.resume, switchWorkerThread)
+			end
 		end
 	end
 
