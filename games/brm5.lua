@@ -3,76 +3,117 @@ if type(extender) ~= "table" then return end
 
 local cloneref = type(cloneref) == "function" and cloneref or function(obj) return obj end
 
-local Players   = cloneref(game:GetService("Players"))
-local Workspace = cloneref(game:GetService("Workspace"))
+local Players = cloneref(game:GetService("Players"))
+
+local function makeConnManager()
+	if type(extender.NewConnectionManager) == "function" then
+		local cm = extender:NewConnectionManager()
+		if cm then return cm end
+	end
+	local conns = {}
+	return {
+		Connect = function(_, sig, fn, label)
+			if not sig or not fn then return nil end
+			local c = sig:Connect(fn)
+			if label ~= nil then
+				if conns[label] and conns[label].Connected then conns[label]:Disconnect() end
+				conns[label] = c
+			else
+				conns[c] = c
+			end
+			return c
+		end,
+		DisconnectAll = function()
+			for _, c in conns do
+				if c and c.Connected then c:Disconnect() end
+			end
+			table.clear(conns)
+		end,
+		Destroy = function(self)
+			self:DisconnectAll()
+		end,
+	}
+end
+
+local worldConns = makeConnManager()
+local bootConns  = makeConnManager()
 
 local localPlayer = Players.LocalPlayer
 if not localPlayer then
-	local conn
-	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+	bootConns:Connect(Players:GetPropertyChangedSignal("LocalPlayer"), function()
 		localPlayer = Players.LocalPlayer
-		if localPlayer and conn then
-			conn:Disconnect()
-			conn = nil
+		if localPlayer then
+			bootConns:DisconnectAll()
 		end
-	end)
+	end, "WaitLP")
 end
 
-if type(getnilinstances) ~= "function" then return end
-
-local worS, repS
-local nilInstances = getnilinstances()
-for i = 1, #nilInstances do
-	local inst = nilInstances[i]
-	if inst.ClassName == "ModuleScript" then
-		local name = inst.Name
-		if name == "WorldService" then
-			worS = inst
-			if repS then break end
-		elseif name == "ReplicatorService" then
-			repS = inst
-			if worS then break end
+local WorldService, ReplicatorService
+if type(shared) == "table" and type(shared.import) == "function" then
+	local okReq, req = pcall(shared.import, "require")
+	if okReq and type(req) == "function" then
+		local okW, ws = pcall(req, "WorldService")
+		local okR, rs = pcall(req, "ReplicatorService")
+		if okW and okR and ws and rs then
+			WorldService, ReplicatorService = ws, rs
 		end
 	end
 end
-if not (worS and repS) then return end
 
-local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
-	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
-	or nil
-local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
-	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
-	or nil
+if not (WorldService and ReplicatorService) then
+	if type(getnilinstances) ~= "function" then return end
+	local worS, repS
+	local nilInstances = getnilinstances()
+	for i = 1, #nilInstances do
+		local inst = nilInstances[i]
+		if inst.ClassName == "ModuleScript" then
+			local name = inst.Name
+			if name == "WorldService" then
+				worS = inst
+				if repS then break end
+			elseif name == "ReplicatorService" then
+				repS = inst
+				if worS then break end
+			end
+		end
+	end
+	if not (worS and repS) then return end
 
-local prevIdentity = nil
-if getIdentityFn then
-	local okId, curId = pcall(getIdentityFn)
-	if okId then prevIdentity = curId end
+	local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
+		or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
+		or nil
+	local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
+		or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
+		or nil
+
+	local prevIdentity = nil
+	if getIdentityFn then
+		local okId, curId = pcall(getIdentityFn)
+		if okId then prevIdentity = curId end
+	end
+
+	if setIdentityFn then pcall(setIdentityFn, 2) end
+	local okW, ws = pcall(require, worS)
+	local okR, rs = pcall(require, repS)
+	if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity) end
+
+	if not (okW and okR and ws and rs) then return end
+	WorldService, ReplicatorService = ws, rs
 end
 
-if setIdentityFn then pcall(setIdentityFn, 2) end
-local okW, WorldService      = pcall(require, worS)
-local okR, ReplicatorService = pcall(require, repS)
-if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity) end
+local actorByModel     = setmetatable({}, { __mode = "k" })
+local registeredOwners = setmetatable({}, { __mode = "k" })
+local playerModels     = setmetatable({}, { __mode = "kv" })
 
-if not (okW and okR and WorldService and ReplicatorService) then return end
+local scratchStaleModels = {}
+local scratchStaleOwners = {}
 
-local POLL_INTERVAL       = 0.5
-local ACTOR_RETRY_DELAY   = 0.15
-local ACTOR_MAP_SYNC_MIN  = 0.05
-
-local pollToken          = nil
-local worldConns         = {}
-local ownerCache         = setmetatable({}, { __mode = "k" })
-local actorCharToOwner   = setmetatable({}, { __mode = "k" })
-local registeredOwners   = setmetatable({}, { __mode = "k" })
-local playerModels       = setmetatable({}, { __mode = "kv" })
-local boundWorld         = nil
-local lastActorMapSync   = -1
-
-local scratchActiveModels = {}
-local scratchStaleModels  = {}
-local scratchStaleOwners  = {}
+local boundWorld        = nil
+local boundWorldDir     = nil
+local savedSettings     = nil
+local hookedCreateActor = false
+local hadOwnCreateActor = false
+local origCreateActor   = nil
 
 local function isExtenderRunning()
 	if type(extender.IsRunning) == "function" then
@@ -81,59 +122,28 @@ local function isExtenderRunning()
 	return extender._running == true and not extender._destroyed
 end
 
-local function disconnectList(list)
-	for i = 1, #list do
-		local conn = list[i]
-		if conn and conn.Connected then
-			conn:Disconnect()
-		end
+local function isLive(inst)
+	if type(extender.IsLiveInstance) == "function" then
+		return extender:IsLiveInstance(inst)
 	end
-	table.clear(list)
+	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
 end
 
 local function isValidPlayer(player)
-	return typeof(player) == "Instance" and player.Parent ~= nil and player:IsA("Player")
+	return player ~= nil and player.Parent == Players
 end
 
-local function isValidActorModel(model)
-	if typeof(model) ~= "Instance" or not model:IsA("Model") then
-		return false
-	end
-	local parent = model.Parent
-	if parent == nil then
-		return false
-	end
-	if boundWorld and parent == boundWorld then
-		return true
-	end
-	return model:IsDescendantOf(Workspace)
-end
-
-local function refreshActorCharMap()
-	table.clear(actorCharToOwner)
-	local actors = ReplicatorService.Actors
-	if type(actors) == "table" then
-		for _, actor in actors do
-			local ch = actor.Character
-			local ow = actor.Owner
-			if ch and ow then
-				actorCharToOwner[ch] = ow
-			end
-		end
-	end
-	lastActorMapSync = os.clock()
-end
-
-local function unregisterStaleModel(model, player)
+local function unregisterModel(model, player)
 	if not model then return end
 	if registeredOwners[model] == player then
 		registeredOwners[model] = nil
 	end
-	if ownerCache[model] == player then
-		ownerCache[model] = nil
-	end
-	if actorCharToOwner[model] == player then
-		actorCharToOwner[model] = nil
+	local actor = actorByModel[model]
+	if actor then
+		local actors = ReplicatorService.Actors
+		if not (type(actors) == "table" and actor.UID ~= nil and actors[actor.UID] == actor) then
+			actorByModel[model] = nil
+		end
 	end
 	if player and playerModels[player] == model then
 		playerModels[player] = nil
@@ -148,241 +158,254 @@ local function unregisterStaleModel(model, player)
 	end
 end
 
-local function customGetPlayer(model)
-	if not isValidActorModel(model) then return nil end
-	local cached = ownerCache[model]
-	if cached and isValidPlayer(cached) and playerModels[cached] == model then
-		return cached
+local function registerActor(actor)
+	if type(actor) ~= "table" or extender._destroyed then return end
+	local model = actor.Character
+	if typeof(model) ~= "Instance" or model.Parent == nil then return end
+
+	actorByModel[model] = actor
+
+	local owner = actor.Owner
+	local isLP  = actor.IsLocalPlayer == true
+	if isLP and not owner then
+		owner = localPlayer
 	end
-	ownerCache[model] = nil
-
-	local mapped = actorCharToOwner[model]
-	if mapped and isValidPlayer(mapped) then
-		ownerCache[model] = mapped
-		return mapped
-	end
-
-	if os.clock() - lastActorMapSync >= ACTOR_MAP_SYNC_MIN then
-		refreshActorCharMap()
-		mapped = actorCharToOwner[model]
-		if mapped and isValidPlayer(mapped) then
-			ownerCache[model] = mapped
-			return mapped
-		end
-	end
-
-	return nil
-end
-
-local function applyModelOwner(model, player)
-	if not isValidActorModel(model) or not isValidPlayer(player) or extender._destroyed then return end
+	if not isValidPlayer(owner) then return end
 
 	local prevOwner = registeredOwners[model]
-	if prevOwner and prevOwner ~= player then
-		unregisterStaleModel(model, prevOwner)
+	if prevOwner and prevOwner ~= owner then
+		unregisterModel(model, prevOwner)
 	end
 
-	local prevModel = playerModels[player]
+	local prevModel = playerModels[owner]
 	if prevModel and prevModel ~= model then
-		unregisterStaleModel(prevModel, player)
+		unregisterModel(prevModel, owner)
 	end
 
-	playerModels[player]    = model
-	ownerCache[model]       = player
-	actorCharToOwner[model] = player
+	playerModels[owner]     = model
+	if registeredOwners[model] == owner then return end
+	registeredOwners[model] = owner
 
-	if registeredOwners[model] == player then return end
-	registeredOwners[model] = player
-
-	if player == localPlayer then
+	if isLP or owner == localPlayer then
 		extender:SetLocalCharacter(model)
 	else
 		if not extender:GetReferenceCharacter() then
 			extender:SetSampleCharacter(model)
 		end
-		extender:RegisterPlayerCharacter(player, model)
+		extender:RegisterPlayerCharacter(owner, model)
 	end
 end
 
-local function reconcileActors()
+local function syncExistingActors()
 	if extender._destroyed then return end
-	local actors       = ReplicatorService.Actors
-	local activeModels = scratchActiveModels
-	table.clear(activeModels)
-	table.clear(actorCharToOwner)
-
+	local actors = ReplicatorService.Actors
 	if type(actors) == "table" then
 		for _, actor in actors do
-			local model = actor.Character
-			local owner = actor.Owner
-			if model and owner then
-				actorCharToOwner[model] = owner
-				if isValidActorModel(model) and isValidPlayer(owner) then
-					activeModels[model] = owner
-					if registeredOwners[model] ~= owner then
-						applyModelOwner(model, owner)
-					else
-						ownerCache[model]   = owner
-						playerModels[owner] = model
-					end
-				end
-			end
+			registerActor(actor)
 		end
 	end
-	lastActorMapSync = os.clock()
+	if ReplicatorService.LocalActor then
+		registerActor(ReplicatorService.LocalActor)
+	end
 
 	local staleCount = 0
 	for model, owner in registeredOwners do
-		if activeModels[model] ~= owner or not isValidActorModel(model) or not isValidPlayer(owner) then
+		local actor = actorByModel[model]
+		local alive = model.Parent ~= nil
+			and actor ~= nil
+			and type(actors) == "table"
+			and actor.UID ~= nil
+			and actors[actor.UID] == actor
+			and isValidPlayer(owner)
+		if not alive then
 			staleCount = staleCount + 1
 			scratchStaleModels[staleCount] = model
 			scratchStaleOwners[staleCount] = owner
 		end
 	end
 
-	table.clear(activeModels)
-
 	if staleCount > 0 then
 		for i = 1, staleCount do
-			unregisterStaleModel(scratchStaleModels[i], scratchStaleOwners[i])
+			unregisterModel(scratchStaleModels[i], scratchStaleOwners[i])
+			scratchStaleModels[i] = nil
+			scratchStaleOwners[i] = nil
 		end
-		table.clear(scratchStaleModels)
-		table.clear(scratchStaleOwners)
 	end
 end
 
-local function handleModelAdded(model)
-	if not isValidActorModel(model) or extender._destroyed then return end
+local function installActorHook()
+	if hookedCreateActor or type(ReplicatorService._createActor) ~= "function" then return end
+	hadOwnCreateActor = rawget(ReplicatorService, "_createActor") ~= nil
+	origCreateActor   = ReplicatorService._createActor
+	hookedCreateActor = true
 
-	local player = customGetPlayer(model)
-	if player then
-		applyModelOwner(model, player)
-		return
-	end
-
-	task.defer(function()
-		if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
-		local retryPlayer = customGetPlayer(model)
-		if retryPlayer then
-			applyModelOwner(model, retryPlayer)
-		elseif task.delay then
-			task.delay(ACTOR_RETRY_DELAY, function()
-				if not isValidActorModel(model) or extender._destroyed or registeredOwners[model] then return end
-				local delayedPlayer = customGetPlayer(model)
-				if delayedPlayer then
-					applyModelOwner(model, delayedPlayer)
-				end
-			end)
+	ReplicatorService._createActor = function(rs, uid, owner, payload, isZombie, pending, ...)
+		local res = origCreateActor(rs, uid, owner, payload, isZombie, pending, ...)
+		if not extender._destroyed then
+			local actors = rs and rs.Actors
+			local actor  = type(actors) == "table" and actors[uid] or nil
+			if actor then
+				registerActor(actor)
+			end
 		end
-	end)
+		return res
+	end
+end
+
+local function uninstallActorHook()
+	if not hookedCreateActor then return end
+	ReplicatorService._createActor = hadOwnCreateActor and origCreateActor or nil
+	hookedCreateActor = false
+	hadOwnCreateActor = false
+	origCreateActor   = nil
+end
+
+local function customGetPlayer(model)
+	if not model then return nil end
+	local actor = actorByModel[model]
+	if actor then
+		local owner = actor.Owner
+		if owner ~= nil and owner.Parent == Players then
+			return owner
+		end
+	end
+	return nil
+end
+
+local function isBRM5AICharacter(model)
+	if not model or model.Parent == nil or extender._destroyed then return false end
+	local actor = actorByModel[model]
+	return actor ~= nil and actor.Owner == nil and not actor.IsLocalPlayer
+end
+
+local function brm5HealthCheck(model)
+	if not model or model.Parent == nil then return false end
+	local actor = actorByModel[model]
+	if actor then
+		if actor.Alive == false then return false end
+		local h = actor.Health
+		if type(h) == "number" and h <= 0 then return false end
+		return true
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	return not hum or hum.Health > 0
+end
+
+local function brm5ESPHealthResolver(model)
+	if not model or model.Parent == nil then return nil, nil end
+	local actor = actorByModel[model]
+	if actor then
+		local h = actor.Health
+		if type(h) == "number" then
+			local maxH = actor.MaxHealth
+			return h, (type(maxH) == "number" and maxH > 0) and maxH or 100
+		end
+	end
+	return nil, nil
 end
 
 local function handleModelRemoved(child)
 	if not child or not child:IsA("Model") then return end
-	local player = registeredOwners[child] or ownerCache[child] or actorCharToOwner[child]
-	registeredOwners[child] = nil
-	ownerCache[child]       = nil
-	actorCharToOwner[child] = nil
-	if player and playerModels[player] == child then
-		playerModels[player] = nil
+	local actor  = actorByModel[child]
+	local actors = ReplicatorService.Actors
+	if actor and actor.UID ~= nil and type(actors) == "table" and actors[actor.UID] == actor then
+		return
 	end
-
-	if extender._destroyed then return end
-	if player == localPlayer then
-		if extender:GetLocalCharacter() == child then
-			extender:SetLocalCharacter(nil)
-		end
-	elseif isValidPlayer(player) then
-		extender:UnregisterPlayerCharacter(player, child)
-	end
-end
-
-local function scanWorldChildren(world)
-	if not world then return end
-	local children = world:GetChildren()
-	for i = 1, #children do
-		handleModelAdded(children[i])
-	end
+	local player = registeredOwners[child] or (actor and actor.Owner)
+	actorByModel[child] = nil
+	unregisterModel(child, player)
 end
 
 local function bindActiveWorld(world)
-	if world == boundWorld then return end
-	disconnectList(worldConns)
+	if world == boundWorld then
+		syncExistingActors()
+		return
+	end
+	worldConns:DisconnectAll()
+	if boundWorldDir and type(extender.RemoveDirectory) == "function" then
+		extender:RemoveDirectory(boundWorldDir)
+		boundWorldDir = nil
+	end
 	boundWorld = world
 	if not world then
-		reconcileActors()
+		syncExistingActors()
 		extender:SetLocalCharacter(nil)
 		return
 	end
 
-	reconcileActors()
-	scanWorldChildren(world)
+	syncExistingActors()
 
-	worldConns[#worldConns + 1] = world.ChildAdded:Connect(handleModelAdded)
-	worldConns[#worldConns + 1] = world.ChildRemoved:Connect(handleModelRemoved)
-end
+	if isLive(world) and type(extender.AddDirectory) == "function" then
+		boundWorldDir = world
+		extender:AddDirectory(world)
+	end
 
-local function startPolling()
-	if pollToken then return end
-	local token = {}
-	pollToken = token
-	task.spawn(function()
-		while pollToken == token and not extender._destroyed do
-			task.wait(POLL_INTERVAL)
-			if pollToken ~= token or extender._destroyed then break end
-
-			local active = WorldService.ActiveWorld
-			if active ~= boundWorld then
-				bindActiveWorld(active)
-			else
-				reconcileActors()
+	worldConns:Connect(world.ChildRemoved, handleModelRemoved, "WorldRemoved")
+	if type(WorldService.Changed) == "table" and type(WorldService.Changed.Connect) == "function" then
+		worldConns:Connect(WorldService.Changed, function()
+			if not extender._destroyed then
+				syncExistingActors()
 			end
-		end
-	end)
+		end, "WorldChanged")
+	end
 end
 
 local function cleanup()
-	pollToken = nil
-	disconnectList(worldConns)
+	uninstallActorHook()
+	worldConns:DisconnectAll()
+	bootConns:DisconnectAll()
+	if boundWorldDir and not extender._destroyed and type(extender.RemoveDirectory) == "function" then
+		extender:RemoveDirectory(boundWorldDir)
+	end
+	boundWorldDir = nil
+	if savedSettings and not extender._destroyed then
+		extender:Set("NPC_REQUIRE_HUMANOID", savedSettings.NPC_REQUIRE_HUMANOID)
+		extender:Set("NPC_FILTER", savedSettings.NPC_FILTER)
+		extender:Set("CUSTOM_HEALTH_CHECK", savedSettings.CUSTOM_HEALTH_CHECK)
+		if savedSettings.wroteESPHealthResolver then
+			extender:Set("ESP_HEALTH_RESOLVER", savedSettings.ESP_HEALTH_RESOLVER)
+		end
+		savedSettings = nil
+	end
 	table.clear(registeredOwners)
-	table.clear(ownerCache)
-	table.clear(actorCharToOwner)
+	table.clear(actorByModel)
 	table.clear(playerModels)
-	table.clear(scratchActiveModels)
 	table.clear(scratchStaleModels)
 	table.clear(scratchStaleOwners)
-	boundWorld       = nil
-	lastActorMapSync = -1
-end
-
-local function destroy()
-	cleanup()
+	boundWorld = nil
 end
 
 local function setup()
 	if extender._destroyed then return end
-	extender:Set("CUSTOM_CHARACTER_SYSTEM", true)
-	extender:Set("GET_PLAYER_FROM_CHARACTER", customGetPlayer)
-
-	local world = WorldService.ActiveWorld
-	if world ~= boundWorld then
-		bindActiveWorld(world)
-	else
-		reconcileActors()
-		scanWorldChildren(world)
+	if not savedSettings then
+		local prevResolver = extender:Get("ESP_HEALTH_RESOLVER")
+		savedSettings = {
+			NPC_REQUIRE_HUMANOID   = extender:Get("NPC_REQUIRE_HUMANOID"),
+			NPC_FILTER             = extender:Get("NPC_FILTER"),
+			CUSTOM_HEALTH_CHECK    = extender:Get("CUSTOM_HEALTH_CHECK"),
+			ESP_HEALTH_RESOLVER    = prevResolver,
+			wroteESPHealthResolver = prevResolver == nil,
+		}
 	end
-	startPolling()
+	extender:Set("NPC_REQUIRE_HUMANOID", false)
+	extender:Set("NPC_FILTER", isBRM5AICharacter)
+	extender:Set("CUSTOM_HEALTH_CHECK", brm5HealthCheck)
+	if savedSettings.wroteESPHealthResolver then
+		extender:Set("ESP_HEALTH_RESOLVER", brm5ESPHealthResolver)
+	end
+
+	installActorHook()
+	bindActiveWorld(WorldService.ActiveWorld)
 end
 
 extender:Set("CUSTOM_CHARACTER_SYSTEM", true)
 extender:Set("GET_PLAYER_FROM_CHARACTER", customGetPlayer)
 extender._customSetup   = setup
 extender._customCleanup = cleanup
-extender._customDestroy = destroy
+extender._customDestroy = cleanup
 
 if isExtenderRunning() then
 	setup()
 else
-	reconcileActors()
-	scanWorldChildren(WorldService.ActiveWorld)
+	syncExistingActors()
 end
