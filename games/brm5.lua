@@ -48,58 +48,45 @@ if not localPlayer then
 	end, "WaitLP")
 end
 
-local WorldService, ReplicatorService
-if type(shared) == "table" and type(shared.import) == "function" then
-	local okReq, req = pcall(shared.import, "require")
-	if okReq and type(req) == "function" then
-		local okW, ws = pcall(req, "WorldService")
-		local okR, rs = pcall(req, "ReplicatorService")
-		if okW and okR and ws and rs then
-			WorldService, ReplicatorService = ws, rs
+if type(getnilinstances) ~= "function" then return end
+
+local worS, repS
+local nilInstances = getnilinstances()
+for i = 1, #nilInstances do
+	local inst = nilInstances[i]
+	if inst.ClassName == "ModuleScript" then
+		local name = inst.Name
+		if name == "WorldService" then
+			worS = inst
+			if repS then break end
+		elseif name == "ReplicatorService" then
+			repS = inst
+			if worS then break end
 		end
 	end
 end
+if not (worS and repS) then return end
 
-if not (WorldService and ReplicatorService) then
-	if type(getnilinstances) ~= "function" then return end
-	local worS, repS
-	local nilInstances = getnilinstances()
-	for i = 1, #nilInstances do
-		local inst = nilInstances[i]
-		if inst.ClassName == "ModuleScript" then
-			local name = inst.Name
-			if name == "WorldService" then
-				worS = inst
-				if repS then break end
-			elseif name == "ReplicatorService" then
-				repS = inst
-				if worS then break end
-			end
-		end
-	end
-	if not (worS and repS) then return end
+local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
+	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
+	or nil
+local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
+	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
+	or nil
 
-	local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
-		or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
-		or nil
-	local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
-		or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
-		or nil
-
-	local prevIdentity = nil
-	if getIdentityFn then
-		local okId, curId = pcall(getIdentityFn)
-		if okId then prevIdentity = curId end
-	end
-
-	if setIdentityFn then pcall(setIdentityFn, 2) end
-	local okW, ws = pcall(require, worS)
-	local okR, rs = pcall(require, repS)
-	if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity) end
-
-	if not (okW and okR and ws and rs) then return end
-	WorldService, ReplicatorService = ws, rs
+local prevIdentity = nil
+if getIdentityFn then
+	local okId, curId = pcall(getIdentityFn)
+	if okId then prevIdentity = curId end
 end
+
+if setIdentityFn then pcall(setIdentityFn, 2) end
+local okW, ws = pcall(require, worS)
+local okR, rs = pcall(require, repS)
+if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity) end
+
+if not (okW and okR and ws and rs) then return end
+local WorldService, ReplicatorService = ws, rs
 
 local actorByModel     = setmetatable({}, { __mode = "k" })
 local actorMaxHealth   = setmetatable({}, { __mode = "k" })
