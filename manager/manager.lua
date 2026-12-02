@@ -126,6 +126,7 @@ local DEFAULTS = {
 	DEATH_DETECT_METHOD    = "Health",
 	NPC_REQUIRE_HUMANOID   = true,
 	CUSTOM_HEALTH_CHECK    = nil,
+	CUSTOM_DEATH_EVENTS    = false,
 	ON_LIMB_READY          = nil,
 	ON_LIMB_LOST           = nil,
 	ON_TARGET_REVIVED      = nil,
@@ -335,26 +336,6 @@ local function splitNormalizedRoot(path)
 	end
 
 	return root, parts, false
-end
-
-local function resolvePathAsync(path, timeoutPerPart)
-	timeoutPerPart = timeoutPerPart or 5
-	local current, parts = splitNormalizedRoot(path)
-	if not current then return nil end
-
-	for i = 2, #parts do
-		local part = parts[i]
-		if part ~= "" then
-			local found = current:FindFirstChild(part)
-			if not found then
-				found = current:WaitForChild(part, timeoutPerPart)
-			end
-			if not found then return nil end
-			current = found
-		end
-	end
-
-	return current
 end
 
 local function resolvePathImmediate(path)
@@ -653,6 +634,16 @@ function TargetEntry:PollCustomHealth()
 	self:_evaluateCustomHealth(false)
 end
 
+function TargetEntry:SetDead(isDead)
+	if self._destroyed then return end
+	if not self._manager._settings.STOP_TRACKING_ON_DEATH then return end
+	local dead = isDead == true
+	if dead ~= self._died then
+		self._died = dead
+		self:_updateTrackedState(dead, not dead)
+	end
+end
+
 function TargetEntry:RefreshGuard(notifyOnDiff)
 	if self._destroyed then return end
 	local wasBlocked = self:IsBlocked()
@@ -670,8 +661,10 @@ function TargetEntry:RefreshGuard(notifyOnDiff)
 
 	if settings.STOP_TRACKING_ON_DEATH then
 		if type(settings.CUSTOM_HEALTH_CHECK) == "function" then
-			self._customPolled = true
-			self._manager:_registerCustomHealthGuard(self)
+			if not settings.CUSTOM_DEATH_EVENTS then
+				self._customPolled = true
+				self._manager:_registerCustomHealthGuard(self)
+			end
 			self:_evaluateCustomHealth(true)
 		else
 			local cached   = self._humanoid
@@ -1265,12 +1258,12 @@ function Manager.new(userSettings)
 		_customHealthGuards = {},
 		_customHealthPoller = false,
 
-		_pendingWatchConns     = {},
-		_pendingWatchDeadlines = {},
-		_pendingWatchDirs      = {},
-		_pendingWatchCount     = 0,
-		_pendingSweepActive    = false,
-		_limbRefreshToken      = nil,
+		_pendingWatchConns    = {},
+		_pendingWatchAncestry = {},
+		_pendingWatchTimers   = {},
+		_pendingWatchDirs     = {},
+		_pendingWatchCount    = 0,
+		_limbRefreshToken     = nil,
 
 		_connections    = nil,
 		_npcConnections = nil,
@@ -1291,6 +1284,7 @@ function Manager.new(userSettings)
 		_dirRefCount       = {},
 		_stringDirMap      = {},
 		_stringWatchTokens = {},
+		_stringWatchConns  = {},
 		_npcDirOwners      = {},
 
 		_customLocalChar    = nil,
@@ -1662,47 +1656,6 @@ function Manager:_finishRegisterNPC(model, dir, cachedHumanoid, preFiltered)
 	end
 end
 
-function Manager:_ensurePendingSweep()
-	if self._pendingSweepActive then return end
-	self._pendingSweepActive = true
-
-	local gen = self._generation
-	task.spawn(function()
-		while self._running and self._npcConnsStarted and not self._destroyed and self._generation == gen do
-			task.wait(0.5)
-			if not (self._running and self._npcConnsStarted and not self._destroyed and self._generation == gen) then
-				break
-			end
-
-			local now       = os.clock()
-			local conns     = self._pendingWatchConns
-			local deadlines = self._pendingWatchDeadlines
-			local dirs      = self._pendingWatchDirs
-
-			for model, exp in deadlines do
-				if now >= exp or not isParented(model) then
-					local c = conns[model]
-					conns[model]     = nil
-					deadlines[model] = nil
-					dirs[model]      = nil
-					if self._pendingWatchCount > 0 then
-						self._pendingWatchCount = self._pendingWatchCount - 1
-					end
-					if c and c.Connected then
-						c:Disconnect()
-					end
-				end
-			end
-
-			if next(deadlines) == nil then
-				self._pendingWatchCount = 0
-				break
-			end
-		end
-		self._pendingSweepActive = false
-	end)
-end
-
 function Manager:_watchForHumanoid(model, dir)
 	if self._pendingWatchConns[model] then return end
 	if self._pendingWatchCount >= MAX_PENDING_NPC_WATCHES then return end
@@ -1713,8 +1666,7 @@ function Manager:_watchForHumanoid(model, dir)
 	end
 
 	local gen = self._generation
-	self._pendingWatchCount            = self._pendingWatchCount + 1
-	self._pendingWatchDeadlines[model] = os.clock() + timeout
+	self._pendingWatchCount = self._pendingWatchCount + 1
 	if dir then
 		self._pendingWatchDirs[model] = dir
 	end
@@ -1731,7 +1683,16 @@ function Manager:_watchForHumanoid(model, dir)
 		end
 	end)
 
-	self:_ensurePendingSweep()
+	self._pendingWatchAncestry[model] = model.AncestryChanged:Connect(function()
+		if model.Parent == nil then
+			self:_cancelPendingNPCWatch(model)
+		end
+	end)
+
+	self._pendingWatchTimers[model] = task.delay(timeout, function()
+		self._pendingWatchTimers[model] = nil
+		self:_cancelPendingNPCWatch(model)
+	end)
 end
 
 function Manager:_cancelPendingNPCWatch(model)
@@ -1743,19 +1704,39 @@ function Manager:_cancelPendingNPCWatch(model)
 		end
 		if conn.Connected then conn:Disconnect() end
 	end
-	self._pendingWatchDeadlines[model] = nil
-	self._pendingWatchDirs[model]      = nil
+	local aConn = self._pendingWatchAncestry[model]
+	if aConn then
+		self._pendingWatchAncestry[model] = nil
+		if aConn.Connected then aConn:Disconnect() end
+	end
+	local timer = self._pendingWatchTimers[model]
+	if timer then
+		self._pendingWatchTimers[model] = nil
+		if timer ~= coroutine.running() then
+			pcall(task.cancel, timer)
+		end
+	end
+	self._pendingWatchDirs[model] = nil
 end
 
 function Manager:_clearAllPendingNPCWatches()
 	for _, conn in self._pendingWatchConns do
 		if conn.Connected then conn:Disconnect() end
 	end
+	for _, aConn in self._pendingWatchAncestry do
+		if aConn.Connected then aConn:Disconnect() end
+	end
+	local running = coroutine.running()
+	for _, timer in self._pendingWatchTimers do
+		if timer ~= running then
+			pcall(task.cancel, timer)
+		end
+	end
 	table.clear(self._pendingWatchConns)
-	table.clear(self._pendingWatchDeadlines)
+	table.clear(self._pendingWatchAncestry)
+	table.clear(self._pendingWatchTimers)
 	table.clear(self._pendingWatchDirs)
-	self._pendingWatchCount  = 0
-	self._pendingSweepActive = false
+	self._pendingWatchCount = 0
 end
 
 function Manager:_unregisterNPC(model)
@@ -1803,39 +1784,103 @@ function Manager:_activateAndWatchStringDir(entry, resolved, gen, token)
 	end
 end
 
+function Manager:_clearStringDirWatch(entry)
+	local conns = self._stringWatchConns[entry]
+	if conns then
+		self._stringWatchConns[entry] = nil
+		disconnectList(conns)
+	end
+end
+
 function Manager:_bindStringDirectoryAsync(entry)
+	self:_clearStringDirWatch(entry)
+
+	local root, parts, fatal = splitNormalizedRoot(entry)
+	if fatal or not root then return end
+
+	local segs = {}
+	for i = 2, #parts do
+		local p = parts[i]
+		if p ~= "" then
+			segs[#segs + 1] = p
+		end
+	end
+
 	local gen   = self._generation
 	local token = {}
 	self._stringWatchTokens[entry] = token
 
-	task.spawn(function()
-		while self._running and self._npcConnsStarted and not self._destroyed
-			and self._generation == gen and self._stringWatchTokens[entry] == token
-			and self:_hasStringDir(entry) do
-
-			local root, _, fatal = splitNormalizedRoot(entry)
-			if fatal or not root then
-				if self._stringWatchTokens[entry] == token then
-					self._stringWatchTokens[entry] = nil
-				end
-				return
-			end
-
-			local resolved = resolvePathAsync(entry, 5)
-			if not (self._running and self._npcConnsStarted and not self._destroyed
-				and self._generation == gen and self._stringWatchTokens[entry] == token
-				and self:_hasStringDir(entry)) then
-				return
-			end
-
-			if resolved and isLiveInstance(resolved) then
-				self:_activateAndWatchStringDir(entry, resolved, gen, token)
-				return
-			end
-
-			task.wait(1)
+	if #segs == 0 then
+		if isLiveInstance(root) then
+			self:_activateAndWatchStringDir(entry, root, gen, token)
 		end
-	end)
+		return
+	end
+
+	local conns = {}
+	self._stringWatchConns[entry] = conns
+
+	local function isStillValid()
+		return self._running and self._npcConnsStarted and not self._destroyed
+			and self._generation == gen and self._stringWatchTokens[entry] == token
+			and self:_hasStringDir(entry)
+	end
+
+	local watchStep
+	local function advance(child, idx)
+		if not isStillValid() then
+			self:_clearStringDirWatch(entry)
+			return
+		end
+		if idx == #segs then
+			self:_clearStringDirWatch(entry)
+			if isLiveInstance(child) then
+				self:_activateAndWatchStringDir(entry, child, gen, token)
+			else
+				self:_bindStringDirectoryAsync(entry)
+			end
+			return
+		end
+		local aConn
+		aConn = child.AncestryChanged:Connect(function()
+			if not isStillValid() then
+				self:_clearStringDirWatch(entry)
+				return
+			end
+			if child.Parent == nil then
+				self:_bindStringDirectoryAsync(entry)
+			end
+		end)
+		conns[#conns + 1] = aConn
+		watchStep(child, idx + 1)
+	end
+
+	watchStep = function(container, idx)
+		if not isStillValid() then
+			self:_clearStringDirWatch(entry)
+			return
+		end
+		local seg      = segs[idx]
+		local existing = container:FindFirstChild(seg)
+		if existing then
+			advance(existing, idx)
+			return
+		end
+		local cConn
+		cConn = container.ChildAdded:Connect(function(child)
+			if not isStillValid() then
+				self:_clearStringDirWatch(entry)
+				return
+			end
+			if child.Name == seg then
+				if cConn and cConn.Connected then cConn:Disconnect() end
+				advance(child, idx)
+			end
+		end)
+		conns[#conns + 1] = cConn
+	end
+
+	watchStep(root, 1)
 end
 
 function Manager:_bindDirectoryEntry(entry)
@@ -2414,6 +2459,10 @@ function Manager:_stopNPCTracking()
 	table.clear(self._dirRefCount)
 	table.clear(self._stringDirMap)
 	table.clear(self._stringWatchTokens)
+	for _, conns in self._stringWatchConns do
+		disconnectList(conns)
+	end
+	table.clear(self._stringWatchConns)
 	table.clear(self._npcDirOwners)
 
 	for i = 1, #npcDataList do
@@ -2499,6 +2548,7 @@ function Manager:RemoveDirectory(dir)
 
 			if type(dir) == "string" then
 				self._stringWatchTokens[dir] = nil
+				self:_clearStringDirWatch(dir)
 			end
 
 			if self._running and self._settings.NPC_ENABLED and self._npcConnsStarted then
@@ -2555,7 +2605,8 @@ function Manager:Set(key, value)
 	end
 
 	if key == "FORCEFIELD_CHECK" or key == "STOP_TRACKING_ON_DEATH"
-		or key == "DEATH_DETECT_METHOD" or key == "CUSTOM_HEALTH_CHECK" then
+		or key == "DEATH_DETECT_METHOD" or key == "CUSTOM_HEALTH_CHECK"
+		or key == "CUSTOM_DEATH_EVENTS" then
 		if self._running then
 			self:_refreshAllTargetGuards()
 		end
@@ -2729,6 +2780,22 @@ function Manager:UnregisterPlayerCharacter(player, model)
 	local pd = self._playerTable[player]
 	if pd then
 		pd:_onCharacterRemoving(model)
+	end
+end
+
+function Manager:SetTargetDead(model, isDead)
+	if self._destroyed or not self._running or not model then return end
+	local entry = self._npcSet[model]
+	if entry then
+		entry:SetDead(isDead)
+		return
+	end
+	local player = self:GetPlayerFromCharacter(model)
+	if player then
+		local slot = self._playerTable[player]
+		if slot and slot._entry and slot._character == model then
+			slot._entry:SetDead(isDead)
+		end
 	end
 end
 
