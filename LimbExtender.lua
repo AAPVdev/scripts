@@ -124,7 +124,6 @@ local function endElevated(prevIdentity)
 end
 
 local COSMETIC_BATCH_SIZE      = 16
-local LATE_SWEEP_BATCH_SIZE    = 10
 local DYNAMIC_SLICE_SIZE       = 16
 local DYNAMIC_SCALE_STEPS      = 10
 local DYNAMIC_SCALE_INV_STEPS  = 1 / DYNAMIC_SCALE_STEPS
@@ -134,7 +133,6 @@ local NON_HRP_ROOT_PRIORITY    = -127
 local DIST_MAX_PAD             = 5
 local DIST_MIN_FACTOR          = 0.1
 local MIN_LIMB_AXIS            = 0.05
-local LATE_SWEEP_DELAY         = 1
 local ESP_RETRY_LIMIT          = 30
 local ESP_RETRY_INTERVAL       = 0.1
 
@@ -681,28 +679,34 @@ local function migrateSignalConnections(realSignal, signalKey, data)
 		local conn = conns[i]
 		if conn.Enabled then
 			local fn = conn.Function
-			if fn and not ownWatchCallbacks[fn] then
-				if not migratedFns then
-					migratedFns = setmetatable({}, { __mode = "k" })
-					data._migratedFns = migratedFns
-				end
-				if not migratedFns[fn] then
-					migratedFns[fn] = true
-					local customEvent = getOrCreateSignalPair(data, signalKey)
-					customEvent:Connect(fn)
-				end
-				conn:Disable()
-				if not disabledConnSet then
-					disabledConnSet = setmetatable({}, { __mode = "k" })
-					data._disabledConnSet = disabledConnSet
-				end
-				if not disabledConnSet[conn] then
-					disabledConnSet[conn] = true
-					if not disabledConns then
-						disabledConns = {}
-						data._disabledConns = disabledConns
+			if not (fn and ownWatchCallbacks[fn]) then
+				if type(fn) == "function" then
+					if not migratedFns then
+						migratedFns = setmetatable({}, { __mode = "k" })
+						data._migratedFns = migratedFns
 					end
-					disabledConns[#disabledConns + 1] = conn
+					if not migratedFns[fn] then
+						migratedFns[fn] = true
+						local customEvent = getOrCreateSignalPair(data, signalKey)
+						customEvent:Connect(fn)
+					end
+				end
+				pcall(conn.Disable, conn)
+				if conn.Enabled then
+					pcall(conn.Disconnect, conn)
+				else
+					if not disabledConnSet then
+						disabledConnSet = setmetatable({}, { __mode = "k" })
+						data._disabledConnSet = disabledConnSet
+					end
+					if not disabledConnSet[conn] then
+						disabledConnSet[conn] = true
+						if not disabledConns then
+							disabledConns = {}
+							data._disabledConns = disabledConns
+						end
+						disabledConns[#disabledConns + 1] = conn
+					end
 				end
 			end
 		end
@@ -747,10 +751,14 @@ local function collectTempDisabled(realSignal, bucket)
 		local conn = conns[i]
 		if conn.Enabled then
 			local fn = conn.Function
-			if fn and not ownWatchCallbacks[fn] then
-				conn:Disable()
-				if not bucket then bucket = {} end
-				bucket[#bucket + 1] = conn
+			if not (fn and ownWatchCallbacks[fn]) then
+				pcall(conn.Disable, conn)
+				if conn.Enabled then
+					pcall(conn.Disconnect, conn)
+				else
+					if not bucket then bucket = {} end
+					bucket[#bucket + 1] = conn
+				end
 			end
 		end
 	end
@@ -760,7 +768,7 @@ end
 local function beginSuppressedWrite(entry, limb, propName)
 	if not (hasGetconnections and entry and limb) then return nil end
 	if limbData._hooksV2Installed then
-		sweepEntrySignals(entry, limb, propName, false)
+		sweepEntrySignals(entry, limb, propName, true)
 		return nil
 	end
 
@@ -868,13 +876,18 @@ local function cleanupEntrySignals(entry, limb, limbAlive)
 	entry._changedSwept    = nil
 	entry._sweptProps      = nil
 	entry._disabledConnSet = nil
-	entry._proxReswept     = nil
 
 	local disabledConns = entry._disabledConns
 	entry._disabledConns = nil
 	if disabledConns then
 		if limbAlive then
-			task.defer(reenableAndResweep, disabledConns, limb)
+			if task.delay then
+				task.delay(0.05, reenableAndResweep, disabledConns, limb)
+			else
+				task.defer(function()
+					task.defer(reenableAndResweep, disabledConns, limb)
+				end)
+			end
 		else
 			for i = 1, #disabledConns do
 				pcall(disabledConns[i].Disconnect, disabledConns[i])
@@ -914,7 +927,26 @@ local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(function(...)
 	return origFn(...)
 end) or nil
 
-limbData._readSpoof = function(data, tag)
+limbData._readSpoof = function(data, keyOrTag, preTag)
+	if data._internalWrite then
+		return false, nil
+	end
+	local tag = preTag ~= nil and preTag or keyOrTag
+	if type(tag) == "string" then
+		local mapped = spoofReadKeys[tag]
+		if type(mapped) == "string" then
+			return true, data[mapped]
+		elseif not mapped then
+			local clean = normalizeSpoofKey(tag)
+			if clean ~= tag then
+				mapped = spoofReadKeys[clean]
+				if type(mapped) == "string" then
+					return true, data[mapped]
+				end
+			end
+		end
+		tag = mapped
+	end
 	if tag == READ_SPECIAL_CHANGED then
 		sweepEntrySignals(data, data.Limb, nil, false)
 		local sig = getOrCreateSignalPair(data, "Changed")
@@ -955,6 +987,16 @@ local function applySpoofedWriteSignals(limb, data, canon)
 end
 
 limbData._writeSpoof = function(limb, data, clean, value, orig)
+	if data._internalWrite then
+		return false
+	end
+	if not orig then
+		clean = normalizeSpoofKey(clean)
+		orig  = spoofWriteKeys[clean]
+		if not orig then
+			return false
+		end
+	end
 	local canon = PROP_ALIASES[clean] or clean
 	if not isValidPropValue(canon, value) then
 		return false
@@ -1001,7 +1043,7 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 					end
 					local readSpoof = limbData._readSpoof
 					if readSpoof then
-						local hit, val = readSpoof(data, tag)
+						local hit, val = readSpoof(data, key, tag)
 						if hit then
 							return val
 						end
@@ -1225,6 +1267,10 @@ end
 
 local function writeLimbSize(entry, limb, targetSize, boundState, step)
 	if limbData._hooksV2Installed then
+		if hasGetconnections then
+			migrateSignalConnections(entry._realChangedSig, "Changed", entry)
+			migrateSignalConnections(getRealPropSig(entry, limb, "Size"), "Size", entry)
+		end
 		entry._internalWrite = true
 		limb.Size            = targetSize
 		entry._internalWrite = false
@@ -1308,7 +1354,6 @@ function LimbExtender:_saveEntryData(char, limb)
 		entry._appliedSize = nil
 		entry._scaleBound  = nil
 		entry._scaleStep   = nil
-		entry._proxReswept = nil
 	else
 		entry = {}
 		cache[char] = entry
@@ -1464,50 +1509,6 @@ function LimbExtender:_syncLimbProperties(entry, limb, resetWatchdogs, cachedLoc
 	end
 end
 
-function LimbExtender:_enqueueLateSweep(entry)
-	self._lateSweepQueue[entry] = os.clock() + LATE_SWEEP_DELAY
-	if self._lateSweepActive then return end
-	self._lateSweepActive = true
-
-	local runId = self._runId
-	task.spawn(function()
-		while self._running and not self._destroyed and self._runId == runId do
-			local now       = os.clock()
-			local processed = 0
-			local nextDue   = nil
-
-			local prevId = beginElevated()
-			for item, dueAt in self._lateSweepQueue do
-				if now >= dueAt then
-					self._lateSweepQueue[item] = nil
-					local limb = item.Limb
-					if limb and limb.Parent and self._playerCache[item.Character] == item then
-						sweepEntrySignals(item, limb, nil, true)
-					end
-					processed = processed + 1
-					if processed >= LATE_SWEEP_BATCH_SIZE then
-						nextDue = now
-						break
-					end
-				elseif not nextDue or dueAt < nextDue then
-					nextDue = dueAt
-				end
-			end
-			endElevated(prevId)
-
-			if not nextDue and next(self._lateSweepQueue) == nil then
-				break
-			end
-			if nextDue and nextDue > now then
-				task.wait(nextDue - now)
-			else
-				task.wait()
-			end
-		end
-		self._lateSweepActive = false
-	end)
-end
-
 function LimbExtender:_enqueueESPRetry(char)
 	if not char or self._espRetryQueue[char] then return end
 	self._espRetryQueue[char] = 0
@@ -1632,18 +1633,12 @@ function LimbExtender:_applyLimb(char, limb)
 
 	self:_syncLimbProperties(entry, limb, true)
 	self:_ensureDynamicLoop()
-
-	if hasGetconnections and limbData._hooksV2Installed then
-		self:_enqueueLateSweep(entry)
-	end
 end
 
 function LimbExtender:_restoreLimb(char, activeLimb)
 	local cache = self._playerCache
 	local entry = cache[char]
 	if not entry then return end
-
-	self._lateSweepQueue[entry] = nil
 
 	disconnectEntryWatchdogs(entry)
 
@@ -1730,10 +1725,8 @@ function LimbExtender:_stopDynamicLoop()
 end
 
 function LimbExtender:_stopAuxQueues()
-	table.clear(self._lateSweepQueue)
 	table.clear(self._espRetryQueue)
-	self._lateSweepActive = false
-	self._espRetryActive  = false
+	self._espRetryActive = false
 end
 
 function LimbExtender:_syncESP(skipSet)
@@ -1794,6 +1787,9 @@ function LimbExtender:_syncChams(skipSet)
 						if not chamsModule.updateHighlight(char, self._chamsSourceKey, config) then
 							chamsModule.addHighlight(char, self._chamsSourceKey, config, 0, true, self._targetAnchors[char])
 						end
+					end
+					if type(chamsModule.stepBudget) == "function" then
+						chamsModule.stepBudget(self:_getLocalPosition(), true)
 					end
 				end
 				return
@@ -1999,15 +1995,6 @@ function LimbExtender:_updateSingleDynamicScale(entry, lx, ly, lz)
 	local prevStep = entry._scaleStep
 	local nextStep = evalDynamicStep(entry, limb.Position, lx, ly, lz)
 	if nextStep == prevStep then return end
-
-	if (prevStep == nil or prevStep >= DYNAMIC_SCALE_STEPS)
-		and nextStep < DYNAMIC_SCALE_STEPS
-		and not entry._proxReswept
-		and hasGetconnections
-		and limbData._hooksV2Installed then
-		entry._proxReswept = true
-		sweepEntrySignals(entry, limb, "Size", true)
-	end
 
 	local targetSize, boundState = stepToSizeAndBound(entry, nextStep)
 	if not targetSize then return end
@@ -2245,8 +2232,6 @@ function LimbExtender.new(userSettings)
 		_dynamicScaleActive  = false,
 		_nextDynamicUpdate   = 0,
 		_scaleCursor         = 1,
-		_lateSweepQueue      = {},
-		_lateSweepActive     = false,
 		_espRetryQueue       = {},
 		_espRetryActive      = false,
 		_customLocalChar     = nil,
@@ -2471,11 +2456,10 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 			if limb and limb.Parent and base then
 				writeLimbSize(entry, limb, base, "max", DYNAMIC_SCALE_STEPS)
 			end
-			entry._maxDistSq   = nil
-			entry._minDistSq   = nil
-			entry._rangeInvSq  = nil
-			entry._scaleStep   = nil
-			entry._proxReswept = nil
+			entry._maxDistSq  = nil
+			entry._minDistSq  = nil
+			entry._rangeInvSq = nil
+			entry._scaleStep  = nil
 		end
 	end
 
