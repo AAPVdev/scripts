@@ -2,6 +2,7 @@ local cloneref = type(cloneref) == "function" and cloneref or function(obj) retu
 
 local Players   = cloneref(game:GetService("Players"))
 local Workspace = cloneref(game:GetService("Workspace"))
+local Terrain   = Workspace.Terrain
 
 local MAX_PENDING_NPC_WATCHES = 128
 local LIMB_REFRESH_SYNC_CAP   = 24
@@ -30,7 +31,11 @@ local ROOT_PART_NAMES = {
 }
 
 local function isLiveInstance(inst)
-	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
+	if typeof(inst) ~= "Instance" then return false end
+	local p = inst.Parent
+	if p == nil then return false end
+	if p == Workspace or p == Players or p == game then return true end
+	return inst:IsDescendantOf(game)
 end
 
 local function isParented(inst)
@@ -117,6 +122,8 @@ local DEFAULTS = {
 	FORCEFIELD_CHECK       = false,
 	STOP_TRACKING_ON_DEATH = true,
 	DEATH_DETECT_METHOD    = "Health",
+	NPC_REQUIRE_HUMANOID   = true,
+	CUSTOM_HEALTH_CHECK    = nil,
 	ON_LIMB_READY          = nil,
 	ON_LIMB_LOST           = nil,
 	ON_TARGET_REVIVED      = nil,
@@ -363,195 +370,19 @@ local function resolvePathImmediate(path)
 	return current
 end
 
-local StreamObserver = {}
-StreamObserver.__index = StreamObserver
+local scratchHealthGuards = {}
 
-function StreamObserver.new(model, onAvailable, onUnavailable, requireAnchor)
-	local self = setmetatable({
-		_model         = model,
-		_onAvailable   = onAvailable,
-		_onUnavailable = onUnavailable,
-		_requireAnchor = requireAnchor ~= false,
-		_active        = false,
-		_destroyed     = false,
-		_anchor        = nil,
-		_ancestryConn  = nil,
-		_anchorConn    = nil,
-		_descAddedConn = nil,
-		_primPartConn  = nil,
-	}, StreamObserver)
-
-	if typeof(model) == "Instance" then
-		self._ancestryConn = model.AncestryChanged:Connect(function()
-			if not self._destroyed then
-				self:_refresh()
-			end
-		end)
-	end
-
-	self:_refresh()
-
-	return self
-end
-
-function StreamObserver:IsActive()
-	return not self._destroyed and self._active
-end
-
-function StreamObserver:SetRequireAnchor(requireAnchor)
-	if self._destroyed then return end
-	local req = requireAnchor ~= false
-	if self._requireAnchor == req then return end
-	self._requireAnchor = req
-	self:_refresh()
-end
-
-function StreamObserver:_resolveAnchor()
-	return resolveCharacterRoot(self._model)
-end
-
-function StreamObserver:_disconnectWaitSignals()
-	self._descAddedConn = disconnectConn(self._descAddedConn)
-	self._primPartConn  = disconnectConn(self._primPartConn)
-end
-
-function StreamObserver:_ensureWaitSignals()
-	local model = self._model
-	if not self._descAddedConn then
-		self._descAddedConn = model.DescendantAdded:Connect(function(desc)
-			if not self._destroyed and desc:IsA("BasePart") then
-				self:_refresh()
-			end
-		end)
-	end
-	if not self._primPartConn then
-		self._primPartConn = model:GetPropertyChangedSignal("PrimaryPart"):Connect(function()
-			if not self._destroyed then
-				self:_refresh()
-			end
-		end)
-	end
-end
-
-function StreamObserver:_bindAnchor(anchor)
-	if self._anchor == anchor then return end
-	self._anchor     = anchor
-	self._anchorConn = disconnectConn(self._anchorConn)
-	if not anchor then return end
-
-	self._anchorConn = anchor.AncestryChanged:Connect(function()
-		if not self._destroyed then
-			self:_refresh()
+local function disconnectList(list)
+	if not list then return end
+	for _, c in list do
+		if c and c.Connected then
+			c:Disconnect()
 		end
-	end)
-end
-
-function StreamObserver:_setActive(active)
-	if self._active == active then return end
-	self._active = active
-
-	local model = self._model
-	if active then
-		local cb = self._onAvailable
-		if type(cb) == "function" then cb(model) end
-	else
-		local cb = self._onUnavailable
-		if type(cb) == "function" then cb(model) end
 	end
+	table.clear(list)
 end
 
-function StreamObserver:_refresh()
-	if self._destroyed then return end
-
-	local model = self._model
-	if not isLiveInstance(model) then
-		self:_bindAnchor(nil)
-		self:_disconnectWaitSignals()
-		self:_setActive(false)
-		return
-	end
-
-	if self._requireAnchor then
-		local currentAnchor = self._anchor
-		if currentAnchor and currentAnchor.Parent ~= nil and currentAnchor:IsDescendantOf(model) then
-			self:_disconnectWaitSignals()
-			self:_setActive(true)
-			return
-		end
-
-		local anchor = self:_resolveAnchor()
-		if anchor then
-			self:_disconnectWaitSignals()
-			self:_bindAnchor(anchor)
-			self:_setActive(true)
-		else
-			self:_bindAnchor(nil)
-			self:_ensureWaitSignals()
-			self:_setActive(false)
-		end
-	else
-		self:_bindAnchor(nil)
-		self:_disconnectWaitSignals()
-		self:_setActive(true)
-	end
-end
-
-function StreamObserver:Destroy()
-	if self._destroyed then return end
-	self._destroyed = true
-
-	self._ancestryConn  = disconnectConn(self._ancestryConn)
-	self._anchorConn    = disconnectConn(self._anchorConn)
-	self._descAddedConn = disconnectConn(self._descAddedConn)
-	self._primPartConn  = disconnectConn(self._primPartConn)
-	self._anchor        = nil
-
-	if self._active then
-		self._active = false
-		local cb = self._onUnavailable
-		if type(cb) == "function" then cb(self._model) end
-	end
-end
-
-local LimbObserver = {}
-LimbObserver.__index = LimbObserver
-
-function LimbObserver.new(manager, model, playerObject, cachedHumanoid)
-	local self = setmetatable({
-		_manager        = manager,
-		_model          = model,
-		_player         = playerObject,
-		_cachedHumanoid = cachedHumanoid,
-		_ready          = false,
-		_died           = false,
-		_resolving      = false,
-		_ffCount        = 0,
-		_limb           = nil,
-		_lifeConn       = nil,
-		_conns          = ConnectionManager.new(),
-		_destroyed      = false,
-		_pathData       = nil,
-		_deathMonitored = false,
-	}, LimbObserver)
-
-	self:_bindLifecycle()
-	self:_start()
-	return self
-end
-
-function LimbObserver:_clearPathConns()
-	local pathData = self._pathData
-	if not pathData then return end
-	local stepKeys = pathData.stepKeys
-	local intKeys  = pathData.intKeys
-	local conns    = self._conns
-	for i = 1, #stepKeys do
-		conns:Disconnect(stepKeys[i])
-		conns:Disconnect(intKeys[i])
-	end
-end
-
-function LimbObserver:_findMatchingChild(container, name, isLeaf)
+local function findMatchingChild(container, name, isLeaf)
 	local first = container:FindFirstChild(name)
 	if not first then return nil end
 	if not isLeaf or first:IsA("BasePart") then
@@ -567,9 +398,372 @@ function LimbObserver:_findMatchingChild(container, name, isLeaf)
 	return nil
 end
 
-function LimbObserver:_resolveStep(container, pathData, depth)
-	if self._destroyed or self._ready or self._died or self._ffCount > 0 then return end
-	if not isParented(container) then return end
+local TargetEntry = {}
+TargetEntry.__index = TargetEntry
+
+function TargetEntry.new(manager, model, playerObject, dir, cachedHumanoid, preFiltered)
+	local self = setmetatable({
+		_manager      = manager,
+		model         = model,
+		player        = playerObject,
+		_dir          = dir,
+		_humanoid     = cachedHumanoid,
+		_destroyed    = false,
+		_ready        = false,
+		_eligible     = playerObject ~= nil,
+		_tracked      = false,
+		_died         = false,
+		_ffCount      = 0,
+		_customPolled = false,
+		_anchor       = nil,
+		_limb         = nil,
+		_limbReady    = false,
+		_pathData     = nil,
+
+		_ancestryConn = nil,
+		_anchorConn   = nil,
+		_waitDescConn = nil,
+		_waitPrimConn = nil,
+		_deathConn    = nil,
+		_ffAddConn    = nil,
+		_ffRemConn    = nil,
+		_humWaitConn  = nil,
+		_limbConn     = nil,
+		_limbWaitConn = nil,
+		_pathConns    = nil,
+	}, TargetEntry)
+
+	if playerObject ~= nil then
+		self:_bindAncestry()
+		self:_refreshStream()
+	else
+		self:EvaluateFilter(preFiltered)
+	end
+
+	return self
+end
+
+function TargetEntry:IsBlocked()
+	return self._died or self._ffCount > 0
+end
+
+function TargetEntry:IsDead()
+	return self._died
+end
+
+function TargetEntry:GetAnchor()
+	if self._destroyed then return nil end
+	local anchor = self._anchor
+	if anchor and anchor.Parent ~= nil and anchor:IsDescendantOf(self.model) then
+		return anchor
+	end
+	return nil
+end
+
+function TargetEntry:GetHumanoid()
+	local h = self._humanoid
+	if h and h.Parent == self.model then
+		return h
+	end
+	h = self.model and self.model:FindFirstChildOfClass("Humanoid") or nil
+	self._humanoid = h
+	return h
+end
+
+function TargetEntry:_bindAncestry()
+	if self._ancestryConn or typeof(self.model) ~= "Instance" then return end
+	self._ancestryConn = self.model.AncestryChanged:Connect(function()
+		if not self._destroyed then
+			self:_refreshStream()
+		end
+	end)
+end
+
+function TargetEntry:_disconnectWaitSignals()
+	self._waitDescConn = disconnectConn(self._waitDescConn)
+	self._waitPrimConn = disconnectConn(self._waitPrimConn)
+end
+
+function TargetEntry:_ensureWaitSignals()
+	local model = self.model
+	if not self._waitDescConn then
+		self._waitDescConn = model.DescendantAdded:Connect(function(desc)
+			if not self._destroyed and desc:IsA("BasePart") then
+				self:_refreshStream()
+			end
+		end)
+	end
+	if not self._waitPrimConn then
+		self._waitPrimConn = model:GetPropertyChangedSignal("PrimaryPart"):Connect(function()
+			if not self._destroyed then
+				self:_refreshStream()
+			end
+		end)
+	end
+end
+
+function TargetEntry:_bindAnchor(anchor)
+	if self._anchor == anchor then return end
+	self._anchor     = anchor
+	self._anchorConn = disconnectConn(self._anchorConn)
+	if not anchor then return end
+
+	self._anchorConn = anchor.AncestryChanged:Connect(function()
+		if not self._destroyed then
+			self:_refreshStream()
+		end
+	end)
+end
+
+function TargetEntry:_teardownGuard()
+	self._deathConn   = disconnectConn(self._deathConn)
+	self._ffAddConn   = disconnectConn(self._ffAddConn)
+	self._ffRemConn   = disconnectConn(self._ffRemConn)
+	self._humWaitConn = disconnectConn(self._humWaitConn)
+	if self._customPolled then
+		self._customPolled = false
+		self._manager:_unregisterCustomHealthGuard(self)
+	end
+	self._died    = false
+	self._ffCount = 0
+end
+
+function TargetEntry:_bindForceField()
+	local model = self.model
+	local count = 0
+	if model:FindFirstChildWhichIsA("ForceField") then
+		local children = model:GetChildren()
+		for i = 1, #children do
+			if children[i]:IsA("ForceField") then
+				count = count + 1
+			end
+		end
+	end
+	self._ffCount = count
+
+	self._ffAddConn = model.ChildAdded:Connect(function(child)
+		if self._destroyed or not child:IsA("ForceField") then return end
+		local wasBlocked = self:IsBlocked()
+		self._ffCount = self._ffCount + 1
+		if not wasBlocked and self:IsBlocked() then
+			self:_updateTrackedState(false, false)
+		end
+	end)
+
+	self._ffRemConn = model.ChildRemoved:Connect(function(child)
+		if self._destroyed or not child:IsA("ForceField") then return end
+		local wasBlocked = self:IsBlocked()
+		self._ffCount = math.max(0, self._ffCount - 1)
+		if wasBlocked and not self:IsBlocked() then
+			self:_updateTrackedState(false, false)
+		end
+	end)
+end
+
+function TargetEntry:_connectReviveSignal(humanoid)
+	if self._destroyed or not humanoid or not isLiveInstance(self.model) then return end
+	self._deathConn = disconnectConn(self._deathConn)
+	local method = self._manager._settings.DEATH_DETECT_METHOD
+
+	if method == "Health" then
+		self._deathConn = humanoid:GetPropertyChangedSignal("Health"):Connect(function()
+			if not self._destroyed and humanoid.Health > 0 then
+				self:_onRevived(humanoid)
+			end
+		end)
+	elseif humanoid.StateChanged then
+		self._deathConn = humanoid.StateChanged:Connect(function(_, newState)
+			if not self._destroyed and newState ~= DEAD_STATE and humanoid.Health > 0 then
+				self:_onRevived(humanoid)
+			end
+		end)
+	end
+end
+
+function TargetEntry:_connectDeathSignal(humanoid)
+	if self._destroyed then return end
+	self._humanoid  = humanoid
+	self._deathConn = disconnectConn(self._deathConn)
+	local method = self._manager._settings.DEATH_DETECT_METHOD
+
+	if method == "Health" then
+		if humanoid.Health <= 0 then
+			self:_onDied(humanoid, true)
+			return
+		end
+		self._deathConn = humanoid:GetPropertyChangedSignal("Health"):Connect(function()
+			if not self._destroyed and humanoid.Health <= 0 then
+				self:_onDied(humanoid, false)
+			end
+		end)
+	else
+		if humanoid.GetState and humanoid:GetState() == DEAD_STATE then
+			self:_onDied(humanoid, true)
+			return
+		end
+		self._deathConn = humanoid.Died:Connect(function()
+			if not self._destroyed then
+				self:_onDied(humanoid, false)
+			end
+		end)
+	end
+end
+
+function TargetEntry:_onDied(humanoid, silent)
+	if self._destroyed or self._died then return end
+	self._died      = true
+	self._deathConn = disconnectConn(self._deathConn)
+	if humanoid then
+		self:_connectReviveSignal(humanoid)
+	end
+	if not silent then
+		self:_updateTrackedState(true, false)
+	end
+end
+
+function TargetEntry:_onRevived(humanoid)
+	if self._destroyed or not self._died then return end
+	self._died      = false
+	self._deathConn = disconnectConn(self._deathConn)
+	if humanoid and humanoid.Parent == self.model then
+		self:_connectDeathSignal(humanoid)
+	end
+	self:_updateTrackedState(false, true)
+end
+
+function TargetEntry:_evaluateCustomHealth(silent)
+	if self._destroyed then return end
+	local fn = self._manager._settings.CUSTOM_HEALTH_CHECK
+	if type(fn) ~= "function" then return end
+	local ok, alive = pcall(fn, self.model, self.player)
+	if not ok then return end
+	local isDead = (alive == false)
+	if isDead ~= self._died then
+		self._died = isDead
+		if not silent then
+			self:_updateTrackedState(isDead, not isDead)
+		end
+	end
+end
+
+function TargetEntry:PollCustomHealth()
+	if self._destroyed or not self._customPolled then return end
+	self:_evaluateCustomHealth(false)
+end
+
+function TargetEntry:RefreshGuard(notifyOnDiff)
+	if self._destroyed then return end
+	local wasBlocked = self:IsBlocked()
+	local wasDead    = self._died
+
+	self:_teardownGuard()
+
+	local model = self.model
+	if not isParented(model) then return end
+	local settings = self._manager._settings
+
+	if settings.FORCEFIELD_CHECK then
+		self:_bindForceField()
+	end
+
+	if settings.STOP_TRACKING_ON_DEATH then
+		local cached   = self._humanoid
+		local humanoid = (cached and cached.Parent == model) and cached or model:FindFirstChildOfClass("Humanoid")
+		self._humanoid = humanoid
+
+		local method = settings.DEATH_DETECT_METHOD
+		if humanoid and method ~= "Custom" then
+			self:_connectDeathSignal(humanoid)
+		elseif type(settings.CUSTOM_HEALTH_CHECK) == "function" then
+			self._customPolled = true
+			self._manager:_registerCustomHealthGuard(self)
+			self:_evaluateCustomHealth(true)
+		elseif settings.NPC_REQUIRE_HUMANOID ~= false or self.player ~= nil then
+			self._humWaitConn = model.ChildAdded:Connect(function(child)
+				if not self._destroyed and child:IsA("Humanoid") then
+					self._humWaitConn = disconnectConn(self._humWaitConn)
+					self:_connectDeathSignal(child)
+					if self._died ~= wasDead then
+						self:_updateTrackedState(self._died, not self._died)
+					end
+				end
+			end)
+		end
+	end
+
+	if notifyOnDiff then
+		local nowBlocked = self:IsBlocked()
+		if wasBlocked ~= nowBlocked then
+			self:_updateTrackedState(self._died and not wasDead, wasDead and not self._died)
+		else
+			self:_updateTrackedState(self._died, false)
+		end
+	end
+end
+
+function TargetEntry:_setReady(ready)
+	if self._ready == ready then return end
+	self._ready = ready
+	if ready then
+		self:RefreshGuard(false)
+		self:_updateTrackedState(false, false)
+	else
+		self:_teardownGuard()
+		self:_updateTrackedState(false, false)
+	end
+end
+
+function TargetEntry:_refreshStream()
+	if self._destroyed then return end
+
+	local model = self.model
+	if not isLiveInstance(model) then
+		self:_bindAnchor(nil)
+		self:_disconnectWaitSignals()
+		self:_setReady(false)
+		return
+	end
+
+	if self._manager._settings.REQUIRE_ANCHOR ~= false then
+		local currentAnchor = self._anchor
+		if currentAnchor and currentAnchor.Parent ~= nil and currentAnchor:IsDescendantOf(model) then
+			self:_disconnectWaitSignals()
+			self:_setReady(true)
+			return
+		end
+
+		local anchor = resolveCharacterRoot(model)
+		if anchor then
+			self:_disconnectWaitSignals()
+			self:_bindAnchor(anchor)
+			self:_setReady(true)
+		else
+			self:_bindAnchor(nil)
+			self:_ensureWaitSignals()
+			self:_setReady(false)
+		end
+	else
+		self:_bindAnchor(nil)
+		self:_disconnectWaitSignals()
+		self:_setReady(true)
+	end
+end
+
+function TargetEntry:SetRequireAnchor()
+	if self._destroyed then return end
+	if self._eligible and self._ancestryConn then
+		self:_refreshStream()
+	end
+end
+
+function TargetEntry:_clearPathConns()
+	if self._pathConns then
+		disconnectList(self._pathConns)
+	end
+end
+
+function TargetEntry:_resolveMultiStep(container, pathData, depth)
+	if self._destroyed or self._limbReady or not isParented(container) then return end
 
 	local segs     = pathData.segs
 	local stepKeys = pathData.stepKeys
@@ -578,338 +772,259 @@ function LimbObserver:_resolveStep(container, pathData, depth)
 	local isLeaf   = depth == #segs
 	local stepKey  = stepKeys[depth]
 
-	local function proceed(child)
-		if self._destroyed or self._ready or self._died or self._ffCount > 0 then return end
+	local pathConns = self._pathConns
+	if not pathConns then
+		pathConns = {}
+		self._pathConns = pathConns
+	end
 
+	local function proceed(child)
+		if self._destroyed or self._limbReady then return end
 		if isLeaf then
 			for i = 1, depth - 1 do
-				self._conns:Disconnect(intKeys[i])
+				local k = intKeys[i]
+				pathConns[k] = disconnectConn(pathConns[k])
 			end
 			self:_onLimbFound(child)
 		else
-			self._conns:Connect(child.AncestryChanged, function()
+			local ik = intKeys[depth]
+			pathConns[ik] = disconnectConn(pathConns[ik])
+			pathConns[ik] = child.AncestryChanged:Connect(function()
 				if self._destroyed then return end
-				if child.Parent == nil or not child:IsDescendantOf(self._model) then
+				if child.Parent == nil or not child:IsDescendantOf(self.model) then
 					for i = depth, #segs do
-						self._conns:Disconnect(stepKeys[i])
-						self._conns:Disconnect(intKeys[i])
+						pathConns[stepKeys[i]] = disconnectConn(pathConns[stepKeys[i]])
+						pathConns[intKeys[i]]  = disconnectConn(pathConns[intKeys[i]])
 					end
-					if self._ready then
-						self:_limbRemoved()
-					elseif not self._died and self._ffCount <= 0 then
-						self:_resolveStep(container, pathData, depth)
+					if self._limbReady then
+						self:_onLimbStreamLost()
+					else
+						self:_resolveMultiStep(container, pathData, depth)
 					end
 				end
-			end, intKeys[depth])
-
-			self:_resolveStep(child, pathData, depth + 1)
+			end)
+			self:_resolveMultiStep(child, pathData, depth + 1)
 		end
 	end
 
-	local existing = self:_findMatchingChild(container, name, isLeaf)
+	local existing = findMatchingChild(container, name, isLeaf)
 	if existing then
 		proceed(existing)
 	else
-		self._conns:Connect(container.ChildAdded, function(child)
+		pathConns[stepKey] = disconnectConn(pathConns[stepKey])
+		pathConns[stepKey] = container.ChildAdded:Connect(function(child)
 			if child.Name == name and (not isLeaf or child:IsA("BasePart")) then
-				self._conns:Disconnect(stepKey)
+				pathConns[stepKey] = disconnectConn(pathConns[stepKey])
 				proceed(child)
 			end
-		end, stepKey)
+		end)
 	end
 end
 
-function LimbObserver:_bindLifecycle()
-	if self._destroyed then return end
-	local model = self._model
-	if not isParented(model) then return end
-
-	self._lifeConn = model.AncestryChanged:Connect(function()
-		if self._destroyed then return end
-		if not isParented(model) or not model:IsDescendantOf(game) then
-			self:_notifyLost(false)
-		end
-	end)
-end
-
-function LimbObserver:_evaluateForceFieldState()
-	if self._destroyed or self._died then return end
-
-	if self._ffCount <= 0 then
-		if not self._ready and not self._resolving and self._pathData then
-			self._resolving = true
-			self:_resolveStep(self._model, self._pathData, 1)
-		end
-	else
-		if self._resolving then
-			self._resolving = false
-			self:_clearPathConns()
-		end
-		if self._ready then
-			self._ready = false
-			local oldLimb = self._limb
-			self._limb = nil
-			self._conns:Disconnect("LimbStream")
-			self:_clearPathConns()
-			self._manager:_onLimbLost(self._player, self._model, oldLimb, false)
-		end
-	end
-end
-
-function LimbObserver:_start()
-	if self._destroyed or self._ready or self._died then return end
-	local model = self._model
-	if not isParented(model) then
-		self:_notifyLost(false)
-		return
-	end
-
+function TargetEntry:_startLimbTracking()
+	if self._destroyed or self._limbReady or not isParented(self.model) then return end
 	local pathData = self._manager._limbPath
 	self._pathData = pathData
 	if not pathData then return end
 
-	local settings = self._manager._settings
-	self._deathMonitored = false
-	if settings.STOP_TRACKING_ON_DEATH then
-		self:_monitorDeathEarly()
-		if self._died or self._destroyed then return end
-	end
-
-	self._ffCount   = 0
-	self._resolving = false
-
-	if settings.FORCEFIELD_CHECK then
-		local count = 0
-		if model:FindFirstChildWhichIsA("ForceField") then
-			local children = model:GetChildren()
-			for i = 1, #children do
-				if children[i]:IsA("ForceField") then
-					count = count + 1
+	local segs = pathData.segs
+	if #segs == 1 then
+		local name     = segs[1]
+		local existing = findMatchingChild(self.model, name, true)
+		if existing then
+			self:_onLimbFound(existing)
+		else
+			self._limbWaitConn = disconnectConn(self._limbWaitConn)
+			self._limbWaitConn = self.model.ChildAdded:Connect(function(child)
+				if not self._destroyed and not self._limbReady and child.Name == name and child:IsA("BasePart") then
+					self._limbWaitConn = disconnectConn(self._limbWaitConn)
+					self:_onLimbFound(child)
 				end
-			end
+			end)
 		end
-		self._ffCount = count
-
-		self._conns:Connect(model.ChildAdded, function(child)
-			if not child:IsA("ForceField") then return end
-			self._ffCount = self._ffCount + 1
-			self:_evaluateForceFieldState()
-		end, "ForceFieldAppeared")
-
-		self._conns:Connect(model.ChildRemoved, function(child)
-			if not child:IsA("ForceField") then return end
-			self._ffCount = math.max(0, self._ffCount - 1)
-			self:_evaluateForceFieldState()
-		end, "ForceFieldWatcher")
-
-		self:_evaluateForceFieldState()
-		return
-	end
-
-	self._resolving = true
-	self:_resolveStep(model, pathData, 1)
-end
-
-function LimbObserver:_monitorDeathEarly()
-	if self._destroyed or self._deathMonitored then return end
-	self._deathMonitored = true
-
-	local cached   = self._cachedHumanoid
-	local humanoid = (cached and cached.Parent == self._model) and cached or self._model:FindFirstChildOfClass("Humanoid")
-	self._cachedHumanoid = nil
-	if humanoid then
-		self:_connectDeathSignal(humanoid)
 	else
-		self._conns:Connect(self._model.ChildAdded, function(child)
-			if child:IsA("Humanoid") then
-				self._conns:Disconnect("WaitForHumanoid")
-				self:_connectDeathSignal(child)
-			end
-		end, "WaitForHumanoid")
+		self:_resolveMultiStep(self.model, pathData, 1)
 	end
 end
 
-function LimbObserver:_connectReviveSignal(humanoid)
-	if self._destroyed or not humanoid or not isLiveInstance(self._model) then return end
-	local method = self._manager._settings.DEATH_DETECT_METHOD
-
-	if method == "Health" then
-		self._conns:Connect(humanoid:GetPropertyChangedSignal("Health"), function()
-			if humanoid.Health > 0 then
-				self:_onCharacterRevived()
-			end
-		end, "ReviveWatch")
-	elseif humanoid.StateChanged then
-		self._conns:Connect(humanoid.StateChanged, function(_, newState)
-			if newState ~= DEAD_STATE and humanoid.Health > 0 then
-				self:_onCharacterRevived()
-			end
-		end, "ReviveWatch")
-	end
-end
-
-function LimbObserver:_connectDeathSignal(humanoid)
-	if self._destroyed then return end
-	local method = self._manager._settings.DEATH_DETECT_METHOD
-
-	if method == "Health" then
-		if humanoid.Health <= 0 then
-			self:_onCharacterDied(humanoid)
-			return
-		end
-		self._conns:Connect(humanoid:GetPropertyChangedSignal("Health"), function()
-			if humanoid.Health <= 0 then
-				self:_onCharacterDied(humanoid)
-			end
-		end, "DeathHealth")
-	else
-		if humanoid.GetState and humanoid:GetState() == DEAD_STATE then
-			self:_onCharacterDied(humanoid)
-			return
-		end
-		self._conns:Connect(humanoid.Died, function()
-			self:_onCharacterDied(humanoid)
-		end, "Died")
-	end
-end
-
-function LimbObserver:_onCharacterDied(humanoid)
-	if self._destroyed or self._died then return end
-	self._died      = true
-	self._resolving = false
-	self:_notifyLost(true)
-	if not self._destroyed and self._died and humanoid then
-		self:_connectReviveSignal(humanoid)
-	end
-end
-
-function LimbObserver:_onCharacterRevived()
-	if self._destroyed or not self._died then return end
-	self._conns:Disconnect("ReviveWatch")
-	self._died           = false
-	self._deathMonitored = false
-
-	if not isLiveInstance(self._model) then return end
-	self._manager:_onTargetRevived(self._player, self._model)
-	if not self._destroyed then
-		self:_start()
-	end
-end
-
-function LimbObserver:_onLimbFound(limb)
-	self._resolving = false
+function TargetEntry:_onLimbFound(limb)
+	self._limbWaitConn = disconnectConn(self._limbWaitConn)
+	self:_clearPathConns()
 	self._limb      = limb
-	self._ready     = true
+	self._limbReady = true
 
-	self._conns:Connect(limb.AncestryChanged, function()
+	self._limbConn = disconnectConn(self._limbConn)
+	self._limbConn = limb.AncestryChanged:Connect(function()
 		if self._destroyed then return end
-		if limb.Parent == nil or not isParented(self._model) or not limb:IsDescendantOf(self._model) then
-			self:_limbRemoved()
+		if limb.Parent == nil or not isParented(self.model) or not limb:IsDescendantOf(self.model) then
+			self:_onLimbStreamLost()
 		end
-	end, "LimbStream")
+	end)
 
-	self._manager:_onLimbReady(self._player, self._model, limb)
+	self._manager:_onLimbReady(self.player, self.model, limb)
 end
 
-function LimbObserver:_limbRemoved()
-	if self._destroyed or not self._ready then return end
+function TargetEntry:_onLimbStreamLost()
+	if self._destroyed or not self._limbReady then return end
 
-	self._ready     = false
-	self._resolving = false
+	self._limbReady = false
 	local oldLimb   = self._limb
 	self._limb      = nil
-
-	self._conns:Disconnect("LimbStream")
+	self._limbConn  = disconnectConn(self._limbConn)
 	self:_clearPathConns()
 
-	self._manager:_onLimbLost(self._player, self._model, oldLimb, false)
+	self._manager:_onLimbLost(self.player, self.model, oldLimb, false)
 
-	if not self._destroyed and not self._died and not self._ready and self._ffCount <= 0 then
-		if isParented(self._model) and self._pathData then
-			self._resolving = true
-			self:_resolveStep(self._model, self._pathData, 1)
+	if not self._destroyed and self._tracked and not self._limbReady and isParented(self.model) and self._manager._limbPath then
+		self:_startLimbTracking()
+	end
+end
+
+function TargetEntry:_teardownLimbTracking(fromDeath)
+	self._limbConn     = disconnectConn(self._limbConn)
+	self._limbWaitConn = disconnectConn(self._limbWaitConn)
+	self:_clearPathConns()
+
+	local wasReady = self._limbReady
+	local oldLimb  = self._limb
+	self._limbReady = false
+	self._limb      = nil
+
+	if wasReady or fromDeath then
+		self._manager:_onLimbLost(self.player, self.model, oldLimb, fromDeath == true)
+	end
+end
+
+function TargetEntry:RefreshLimb()
+	if self._destroyed then return end
+	self:_teardownLimbTracking(false)
+	if not self._destroyed and self._tracked and self._manager._limbPath then
+		self:_startLimbTracking()
+	end
+end
+
+function TargetEntry:_updateTrackedState(fromDeath, wasRevived)
+	if self._destroyed then return end
+	local manager     = self._manager
+	local model       = self.model
+	local shouldTrack = self._ready and self._eligible and not self:IsBlocked()
+
+	if shouldTrack and not self._tracked then
+		self._tracked = true
+		manager:_onTargetTracked(model)
+		local anchor = self:GetAnchor() or resolveCharacterRoot(model)
+		local hum    = self:GetHumanoid()
+		if self.player then
+			manager:_fireCallback("ON_CHARACTER_ADDED", manager._settings.ON_CHARACTER_ADDED, self.player, model, anchor, hum)
+		else
+			manager:_fireCallback("ON_NPC_ADDED", manager._settings.ON_NPC_ADDED, model, anchor, hum)
+		end
+		if wasRevived and not self._destroyed and self._tracked then
+			manager:_onTargetRevived(self.player, model, anchor, hum)
+		end
+		if not self._destroyed and self._tracked and manager._limbPath then
+			self:_startLimbTracking()
+		end
+	elseif not shouldTrack and self._tracked then
+		self._tracked = false
+		local diedFlag = fromDeath == true or self._died
+		self:_teardownLimbTracking(diedFlag)
+		if not self._destroyed then
+			manager:_onTargetUntracked(model)
+			if self.player then
+				manager:_fireCallback("ON_CHARACTER_REMOVING", manager._settings.ON_CHARACTER_REMOVING, self.player, model)
+			else
+				manager:_fireCallback("ON_NPC_REMOVING", manager._settings.ON_NPC_REMOVING, model)
+			end
 		end
 	end
 end
 
-function LimbObserver:_notifyLost(fromDeath)
+function TargetEntry:EvaluateFilter(preFiltered)
+	if self._destroyed or self.player ~= nil then return end
+	local eligible = true
+	if not preFiltered then
+		local filter = self._manager._settings.NPC_FILTER
+		if type(filter) == "function" then
+			local ok, result = pcall(filter, self.model)
+			eligible = (ok and result) and true or false
+		end
+	end
+	self._eligible = eligible
+
+	if eligible then
+		if not self._ancestryConn then
+			self:_bindAncestry()
+			self:_refreshStream()
+			return
+		end
+	else
+		self:_teardownGuard()
+		self._ancestryConn = disconnectConn(self._ancestryConn)
+		self:_bindAnchor(nil)
+		self:_disconnectWaitSignals()
+		self._ready = false
+	end
+
+	self:_updateTrackedState(false, false)
+end
+
+function TargetEntry:IsStructurallyValid()
+	local manager = self._manager
+	local model   = self.model
+	if not isParented(model) or not model:IsA("Model") then return false end
+	if model == manager:GetLocalCharacter() then return false end
+	if manager._settings.NPC_REQUIRE_HUMANOID ~= false and not model:FindFirstChildOfClass("Humanoid") then
+		return false
+	end
+	if manager:GetPlayerFromCharacter(model) then return false end
+	return true
+end
+
+function TargetEntry:Destroy()
 	if self._destroyed then return end
+	local wasTracked = self._tracked
+	local model      = self.model
+	local player     = self.player
+	self._tracked    = false
+	self._destroyed  = true
 
-	local wasReady  = self._ready
-	local oldLimb   = self._limb
+	self:_teardownLimbTracking(false)
+	self:_teardownGuard()
+	self._ancestryConn = disconnectConn(self._ancestryConn)
+	self:_bindAnchor(nil)
+	self:_disconnectWaitSignals()
+	self._ready    = false
+	self._humanoid = nil
 
-	self._ready     = false
-	self._resolving = false
-	self._limb      = nil
-	self._conns:DisconnectAll()
-
-	if wasReady or fromDeath then
-		self._manager:_onLimbLost(self._player, self._model, oldLimb, fromDeath == true)
+	if wasTracked then
+		self._manager:_onTargetUntracked(model)
+		if player then
+			self._manager:_fireCallback("ON_CHARACTER_REMOVING", self._manager._settings.ON_CHARACTER_REMOVING, player, model)
+		else
+			self._manager:_fireCallback("ON_NPC_REMOVING", self._manager._settings.ON_NPC_REMOVING, model)
+		end
 	end
 end
 
-function LimbObserver:Refresh()
-	if self._destroyed then return end
+local PlayerSlot = {}
+PlayerSlot.__index = PlayerSlot
 
-	local wasReady  = self._ready
-	local oldLimb   = self._limb
-
-	self._ready          = false
-	self._died           = false
-	self._resolving      = false
-	self._ffCount        = 0
-	self._deathMonitored = false
-	self._limb           = nil
-	self._conns:DisconnectAll()
-
-	if wasReady then
-		self._manager:_onLimbLost(self._player, self._model, oldLimb, false)
-		if self._destroyed then return end
-	end
-
-	self:_start()
-end
-
-function LimbObserver:Destroy()
-	if self._destroyed then return end
-	self._destroyed = true
-
-	local manager  = self._manager
-	local player   = self._player
-	local model    = self._model
-	local wasReady = self._ready
-	local oldLimb  = self._limb
-
-	self._ready     = false
-	self._resolving = false
-	self._limb      = nil
-	self._lifeConn  = disconnectConn(self._lifeConn)
-	self._conns:Destroy()
-
-	if wasReady then
-		manager:_onLimbLost(player, model, oldLimb, false)
-	end
-end
-
-local PlayerData = {}
-PlayerData.__index = PlayerData
-
-function PlayerData.new(parent, player, initialChar)
+function PlayerSlot.new(parent, player, initialChar)
 	local self = setmetatable({
-		_parent            = parent,
-		player             = player,
-		conns              = ConnectionManager.new(),
-		_destroyed         = false,
-		_character         = nil,
-		_characterObserver = nil,
-		_limbObserver      = nil,
-		_ready             = false,
-		_eligible          = false,
-		_tracked           = false,
-	}, PlayerData)
+		_parent      = parent,
+		player       = player,
+		_destroyed   = false,
+		_character   = nil,
+		_entry       = nil,
+		_eligible    = false,
+		_charAddConn = nil,
+		_charRemConn = nil,
+		_teamConn    = nil,
+	}, PlayerSlot)
 
-	self:_updateCharacterModeSignals()
-	self:_updateTeamSignal()
+	self:UpdateCharacterModeSignals()
+	self:UpdateTeamSignal()
 	self._eligible = parent:_evaluatePlayerFilter(player)
 
 	local char = initialChar
@@ -923,123 +1038,67 @@ function PlayerData.new(parent, player, initialChar)
 	return self
 end
 
-function PlayerData:_updateCharacterModeSignals()
+function PlayerSlot:UpdateCharacterModeSignals()
 	if self._destroyed then return end
 	if not self._parent._settings.CUSTOM_CHARACTER_SYSTEM then
-		self.conns:Connect(self.player.CharacterAdded, function(char)
-			self:_onCharacterAdded(char)
-		end, "CharacterAdded")
-
-		self.conns:Connect(self.player.CharacterRemoving, function(char)
-			self:_onCharacterRemoving(char)
-		end, "CharacterRemoving")
-
-		self.conns:Connect(self.player:GetPropertyChangedSignal("Character"), function()
-			if self._destroyed then return end
-			local char = self.player.Character
-			if char then
-				if self._character ~= char then
-					self:_onCharacterAdded(char)
-				end
-			elseif self._character ~= nil then
-				self:_onCharacterRemoving(self._character)
-			end
-		end, "CharacterChanged")
+		if not self._charAddConn then
+			self._charAddConn = self.player.CharacterAdded:Connect(function(char)
+				self:_onCharacterAdded(char)
+			end)
+		end
+		if not self._charRemConn then
+			self._charRemConn = self.player.CharacterRemoving:Connect(function(char)
+				self:_onCharacterRemoving(char)
+			end)
+		end
 	else
-		self.conns:Disconnect("CharacterAdded")
-		self.conns:Disconnect("CharacterRemoving")
-		self.conns:Disconnect("CharacterChanged")
+		self._charAddConn = disconnectConn(self._charAddConn)
+		self._charRemConn = disconnectConn(self._charRemConn)
 	end
 end
 
-function PlayerData:_updateTeamSignal()
+function PlayerSlot:UpdateTeamSignal()
 	local s = self._parent._settings
 	if s.TEAM_MODE ~= "none" then
-		self.conns:Connect(self.player:GetPropertyChangedSignal("Team"), function()
-			self:EvaluateFilter()
-		end, "TeamChanged")
+		if not self._teamConn then
+			self._teamConn = self.player:GetPropertyChangedSignal("Team"):Connect(function()
+				self:EvaluateFilter()
+			end)
+		end
 	else
-		self.conns:Disconnect("TeamChanged")
+		self._teamConn = disconnectConn(self._teamConn)
 	end
 end
 
-function PlayerData:_ensureCharacterObserver()
-	if self._destroyed or self._characterObserver then return end
-	local char = self._character
-	if not char or typeof(char) ~= "Instance" or not char:IsA("Model") then return end
-
-	local requireAnchor = self._parent._settings.REQUIRE_ANCHOR
-
-	local function onReady()
-		if self._destroyed or self._character ~= char then return end
-		self._ready = true
-		self:_updateTrackedState()
-	end
-
-	local function onUnready()
-		if self._destroyed or self._character ~= char then return end
-		self._ready = false
-		self:_updateTrackedState()
-	end
-
-	local obs = StreamObserver.new(char, onReady, onUnready, requireAnchor)
-	if self._destroyed or self._character ~= char or not self._eligible then
-		obs:Destroy()
-	else
-		self._characterObserver = obs
-	end
-end
-
-function PlayerData:EvaluateFilter()
+function PlayerSlot:EvaluateFilter()
 	if self._destroyed then return end
 	local eligible = self._parent:_evaluatePlayerFilter(self.player)
 	self._eligible = eligible
 
 	if eligible then
-		if self._character and not self._characterObserver then
-			self:_ensureCharacterObserver()
-			return
+		if self._character and not self._entry then
+			local entry = TargetEntry.new(self._parent, self._character, self.player)
+			if self._destroyed or self._character ~= entry.model or not self._eligible then
+				entry:Destroy()
+			else
+				self._entry = entry
+			end
 		end
-	else
-		if self._characterObserver then
-			self:_teardownCharacterObserver()
-		end
-	end
-
-	self:_updateTrackedState()
-end
-
-function PlayerData:_updateTrackedState()
-	if self._destroyed then return end
-	local parent      = self._parent
-	local char        = self._character
-	local shouldTrack = self._ready and self._eligible and char ~= nil
-
-	if shouldTrack and not self._tracked then
-		self._tracked = true
-		parent:_onTargetTracked(char)
-		parent:_fireCallback("ON_CHARACTER_ADDED", parent._settings.ON_CHARACTER_ADDED, self.player, char)
-		if not self._destroyed and self._tracked and parent._limbPath then
-			self:_setupLimbTracking(char)
-		end
-	elseif not shouldTrack and self._tracked then
-		self._tracked = false
-		self:_teardownLimbTracking()
-		if not self._destroyed then
-			parent:_onTargetUntracked(char)
-			parent:_fireCallback("ON_CHARACTER_REMOVING", parent._settings.ON_CHARACTER_REMOVING, self.player, char)
-		end
+	elseif self._entry then
+		local entry = self._entry
+		self._entry = nil
+		entry:Destroy()
 	end
 end
 
-function PlayerData:_onCharacterAdded(char)
+function PlayerSlot:_onCharacterAdded(char)
 	if self._destroyed or typeof(char) ~= "Instance" or not char:IsA("Model") then return end
 
 	self._parent:_unregisterNPC(char)
 
 	if self._character == char then
-		if self._eligible and not self._characterObserver then
-			self:_ensureCharacterObserver()
+		if self._eligible and not self._entry then
+			self:EvaluateFilter()
 		end
 		return
 	end
@@ -1051,208 +1110,43 @@ function PlayerData:_onCharacterAdded(char)
 
 	self._character = char
 	if self._eligible then
-		self:_ensureCharacterObserver()
+		local entry = TargetEntry.new(self._parent, char, self.player)
+		if self._destroyed or self._character ~= char or not self._eligible then
+			entry:Destroy()
+		else
+			self._entry = entry
+		end
 	end
 end
 
-function PlayerData:_teardownCharacterObserver()
-	if self._characterObserver then
-		local obs = self._characterObserver
-		self._characterObserver = nil
-		obs:Destroy()
-	end
-	self._ready = false
-end
-
-function PlayerData:_setupLimbTracking(char)
-	if self._destroyed or not isLiveInstance(char) then return end
-	self:_teardownLimbTracking()
-	self._limbObserver = LimbObserver.new(self._parent, char, self.player)
-end
-
-function PlayerData:_teardownLimbTracking()
-	if self._limbObserver then
-		local obs = self._limbObserver
-		self._limbObserver = nil
-		obs:Destroy()
-	end
-end
-
-function PlayerData:_onCharacterRemoving(char)
+function PlayerSlot:_onCharacterRemoving(char)
 	if self._destroyed then return end
 	if char ~= nil and self._character ~= char then return end
 	local oldChar = self._character
 	if not oldChar then return end
 
-	self:_teardownCharacterObserver()
-	self:_updateTrackedState()
+	if self._entry then
+		local entry = self._entry
+		self._entry = nil
+		entry:Destroy()
+	end
 	if self._character == oldChar then
 		self._character = nil
 	end
 end
 
-function PlayerData:Destroy()
+function PlayerSlot:Destroy()
 	if self._destroyed then return end
-	local wasTracked = self._tracked
-	local oldChar    = self._character
-	self._tracked    = false
-	self._destroyed  = true
-
-	self.conns:Destroy()
-	self:_teardownLimbTracking()
-	self:_teardownCharacterObserver()
+	self._destroyed   = true
+	self._charAddConn = disconnectConn(self._charAddConn)
+	self._charRemConn = disconnectConn(self._charRemConn)
+	self._teamConn    = disconnectConn(self._teamConn)
+	if self._entry then
+		local entry = self._entry
+		self._entry = nil
+		entry:Destroy()
+	end
 	self._character = nil
-
-	if wasTracked and oldChar then
-		self._parent:_onTargetUntracked(oldChar)
-		self._parent:_fireCallback("ON_CHARACTER_REMOVING", self._parent._settings.ON_CHARACTER_REMOVING, self.player, oldChar)
-	end
-end
-
-local NPCData = {}
-NPCData.__index = NPCData
-
-function NPCData.new(manager, model, dir, cachedHumanoid)
-	local self = setmetatable({
-		_manager      = manager,
-		model         = model,
-		_dir          = dir,
-		_humanoid     = cachedHumanoid,
-		_destroyed    = false,
-		_observer     = nil,
-		_limbObserver = nil,
-		_ready        = false,
-		_eligible     = false,
-		_tracked      = false,
-	}, NPCData)
-
-	self:EvaluateFilter()
-
-	return self
-end
-
-function NPCData:_setupObserver()
-	if self._destroyed or self._observer then return end
-	local manager       = self._manager
-	local model         = self.model
-	local requireAnchor = manager._settings.REQUIRE_ANCHOR
-
-	local function onReady()
-		if self._destroyed then return end
-		self._ready = true
-		self:_updateTrackedState()
-	end
-
-	local function onUnready()
-		if self._destroyed then return end
-		self._ready = false
-		self:_updateTrackedState()
-	end
-
-	local obs = StreamObserver.new(model, onReady, onUnready, requireAnchor)
-	if self._destroyed or not self._eligible then
-		obs:Destroy()
-	else
-		self._observer = obs
-	end
-end
-
-function NPCData:_teardownObserver()
-	if self._observer then
-		local obs = self._observer
-		self._observer = nil
-		obs:Destroy()
-	end
-	self._ready = false
-end
-
-function NPCData:EvaluateFilter()
-	if self._destroyed then return end
-	local filter   = self._manager._settings.NPC_FILTER
-	local eligible = true
-	if type(filter) == "function" then
-		local ok, result = pcall(filter, self.model)
-		eligible = (ok and result) and true or false
-	end
-	self._eligible = eligible
-
-	if eligible then
-		if not self._observer then
-			self:_setupObserver()
-			return
-		end
-	else
-		if self._observer then
-			self:_teardownObserver()
-		end
-	end
-
-	self:_updateTrackedState()
-end
-
-function NPCData:_updateTrackedState()
-	if self._destroyed then return end
-	local manager     = self._manager
-	local model       = self.model
-	local shouldTrack = self._ready and self._eligible
-
-	if shouldTrack and not self._tracked then
-		self._tracked = true
-		manager:_onTargetTracked(model)
-		manager:_fireCallback("ON_NPC_ADDED", manager._settings.ON_NPC_ADDED, model)
-		if not self._destroyed and self._tracked and manager._limbPath then
-			self:_setupLimbTracking()
-		end
-	elseif not shouldTrack and self._tracked then
-		self._tracked = false
-		self:_teardownLimbTracking()
-		if not self._destroyed then
-			manager:_onTargetUntracked(model)
-			manager:_fireCallback("ON_NPC_REMOVING", manager._settings.ON_NPC_REMOVING, model)
-		end
-	end
-end
-
-function NPCData:_setupLimbTracking()
-	if self._destroyed or not isParented(self.model) then return end
-	self:_teardownLimbTracking()
-	local cachedHum = self._humanoid
-	self._humanoid  = nil
-	self._limbObserver = LimbObserver.new(self._manager, self.model, nil, cachedHum)
-end
-
-function NPCData:_teardownLimbTracking()
-	if self._limbObserver then
-		local obs = self._limbObserver
-		self._limbObserver = nil
-		obs:Destroy()
-	end
-end
-
-function NPCData:IsStructurallyValid()
-	local manager = self._manager
-	local model   = self.model
-	if not isParented(model) or not model:IsA("Model") then return false end
-	if model == manager:GetLocalCharacter() then return false end
-	if not model:FindFirstChildOfClass("Humanoid") then return false end
-	if manager:GetPlayerFromCharacter(model) then return false end
-	return true
-end
-
-function NPCData:Destroy()
-	if self._destroyed then return end
-	local wasTracked = self._tracked
-	local model      = self.model
-	self._tracked    = false
-	self._destroyed  = true
-
-	self:_teardownLimbTracking()
-	self:_teardownObserver()
-
-	if wasTracked then
-		self._manager:_onTargetUntracked(model)
-		self._manager:_fireCallback("ON_NPC_REMOVING", self._manager._settings.ON_NPC_REMOVING, model)
-	end
 end
 
 local Manager = {}
@@ -1365,6 +1259,8 @@ function Manager.new(userSettings)
 		_customPlayerChars  = {},
 		_customCharToPlayer = {},
 		_npcSet             = {},
+		_customHealthGuards = {},
+		_customHealthPoller = false,
 
 		_pendingWatchConns     = {},
 		_pendingWatchDeadlines = {},
@@ -1394,6 +1290,8 @@ function Manager.new(userSettings)
 		_npcDirOwners      = {},
 
 		_customLocalChar    = nil,
+		_localAnchor        = nil,
+		_localAnchorChar    = nil,
 		_sampleChar         = nil,
 		_lastEmittedRefChar = nil,
 		_refCharBindable    = refBindable,
@@ -1540,6 +1438,45 @@ function Manager:GetLocalCharacter()
 	return isLiveInstance(stdChar) and stdChar or nil
 end
 
+function Manager:GetLocalAnchor()
+	if self._destroyed then return nil end
+	local char = self:GetLocalCharacter()
+	if not char then
+		self._localAnchor     = nil
+		self._localAnchorChar = nil
+		return nil
+	end
+	local cached = self._localAnchor
+	if self._localAnchorChar == char and cached and cached.Parent ~= nil and cached:IsDescendantOf(char) then
+		return cached
+	end
+	local anchor = resolveCharacterRoot(char)
+	self._localAnchorChar = char
+	self._localAnchor     = anchor
+	return anchor
+end
+
+function Manager:GetTargetContext(model)
+	if self._destroyed or not model then return nil, nil, nil end
+	local player = self:GetPlayerFromCharacter(model)
+	if player then
+		local slot = self._playerTable[player]
+		if slot and slot._entry and slot._character == model then
+			local entry  = slot._entry
+			local anchor = entry:GetAnchor() or resolveCharacterRoot(model)
+			local hum    = entry:GetHumanoid()
+			return anchor, hum, player
+		end
+	end
+	local npcEntry = self._npcSet[model]
+	if npcEntry then
+		local anchor = npcEntry:GetAnchor() or resolveCharacterRoot(model)
+		local hum    = npcEntry:GetHumanoid()
+		return anchor, hum, nil
+	end
+	return resolveCharacterRoot(model), model:FindFirstChildOfClass("Humanoid"), player
+end
+
 function Manager:SetSampleCharacter(model)
 	if self._destroyed then return end
 	if model ~= nil and not isLiveInstance(model) then
@@ -1586,8 +1523,6 @@ function Manager:OnReferenceCharacterChanged(callback)
 	return self._refCharBindable.Event:Connect(callback)
 end
 
-Manager.OnLocalCharacterChanged = Manager.OnReferenceCharacterChanged
-
 function Manager:_onLimbReady(player, model, limb)
 	local cb = self._settings.ON_LIMB_READY
 	self:_fireCallback("ON_LIMB_READY", cb, player, model, limb)
@@ -1598,19 +1533,67 @@ function Manager:_onLimbLost(player, model, limb, fromDeath)
 	self:_fireCallback("ON_LIMB_LOST", cb, player, model, limb, fromDeath == true)
 end
 
-function Manager:_onTargetRevived(player, model)
+function Manager:_onTargetRevived(player, model, anchor, hum)
 	local cb = self._settings.ON_TARGET_REVIVED
-	self:_fireCallback("ON_TARGET_REVIVED", cb, player, model)
+	self:_fireCallback("ON_TARGET_REVIVED", cb, player, model, anchor, hum)
+end
+
+function Manager:_registerCustomHealthGuard(guard)
+	self._customHealthGuards[guard] = true
+	if self._customHealthPoller or not self._running or self._destroyed then return end
+	self._customHealthPoller = true
+	local gen = self._generation
+	local pgen = self._playerGeneration
+	task.spawn(function()
+		while self._running and not self._destroyed and self._generation == gen and self._playerGeneration == pgen do
+			task.wait(0.25)
+			if not self._running or self._destroyed or self._generation ~= gen or self._playerGeneration ~= pgen then
+				break
+			end
+			if next(self._customHealthGuards) == nil or not self._settings.STOP_TRACKING_ON_DEATH or type(self._settings.CUSTOM_HEALTH_CHECK) ~= "function" then
+				break
+			end
+			local n = 0
+			for g in self._customHealthGuards do
+				n = n + 1
+				scratchHealthGuards[n] = g
+			end
+			for i = 1, n do
+				local g = scratchHealthGuards[i]
+				scratchHealthGuards[i] = nil
+				if self._running and not self._destroyed and self._customHealthGuards[g] and not g._destroyed then
+					g:PollCustomHealth()
+				end
+			end
+		end
+		self._customHealthPoller = false
+	end)
+end
+
+function Manager:_unregisterCustomHealthGuard(guard)
+	self._customHealthGuards[guard] = nil
+end
+
+function Manager:_refreshAllTargetGuards()
+	for _, slot in self._playerTable do
+		if self._destroyed or not self._running then return end
+		if slot._entry then
+			slot._entry:RefreshGuard(true)
+		end
+	end
+	for _, entry in self._npcSet do
+		if self._destroyed or not self._running then return end
+		entry:RefreshGuard(true)
+	end
 end
 
 function Manager:_isIgnoredNPCAncestry(model, rootDir)
 	local localChar = self._customLocalChar or (localPlayer and localPlayer.Character)
 	if model == localChar then return true end
-	local cam     = Workspace.CurrentCamera
-	local terrain = Workspace.Terrain
-	local parent  = model.Parent
+	local cam    = Workspace.CurrentCamera
+	local parent = model.Parent
 	while parent and parent ~= rootDir and parent ~= Workspace and parent ~= game do
-		if parent == cam or parent == terrain or parent == localChar then
+		if parent == cam or parent == Terrain or parent == localChar then
 			return true
 		end
 		if self._npcSet[parent] or self._customCharToPlayer[parent] then
@@ -1628,7 +1611,7 @@ function Manager:_checkNPCStructural(model, allowMissingWatch)
 	if not model or not model:IsA("Model") then return false, false, nil end
 	if model == self:GetLocalCharacter() then return false, false, nil end
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if not hum then
+	if not hum and self._settings.NPC_REQUIRE_HUMANOID ~= false then
 		if not allowMissingWatch then return false, false, nil end
 		if self:GetPlayerFromCharacter(model) then return false, false, nil end
 		return false, true, nil
@@ -1638,10 +1621,10 @@ function Manager:_checkNPCStructural(model, allowMissingWatch)
 end
 
 function Manager:_registerNPC(model, dir, isInitialScan)
-	if self._destroyed or not model then return end
-	if not isParented(model) then return end
-	if self._npcSet[model] or self._pendingWatchConns[model] then return end
-	if not isInitialScan and not isLiveInstance(model) then return end
+	if self._destroyed or not model then return false end
+	if not isParented(model) then return false end
+	if self._npcSet[model] or self._pendingWatchConns[model] then return false end
+	if not isInitialScan and not isLiveInstance(model) then return false end
 
 	local allowWatch = not isInitialScan
 	local valid, missingHumanoid, hum = self:_checkNPCStructural(model, allowWatch)
@@ -1649,25 +1632,26 @@ function Manager:_registerNPC(model, dir, isInitialScan)
 		if allowWatch and missingHumanoid then
 			self:_watchForHumanoid(model, dir)
 		end
-		return
+		return false
 	end
 
 	self:_finishRegisterNPC(model, dir, hum)
+	return true
 end
 
-function Manager:_finishRegisterNPC(model, dir, cachedHumanoid)
+function Manager:_finishRegisterNPC(model, dir, cachedHumanoid, preFiltered)
 	if self._destroyed or not isParented(model) then return end
 	if self._npcSet[model] then return end
 	if not cachedHumanoid then
 		if model == self:GetLocalCharacter() or self:GetPlayerFromCharacter(model) then return end
 	end
 
-	local data = NPCData.new(self, model, dir, cachedHumanoid)
+	local entry = TargetEntry.new(self, model, nil, dir, cachedHumanoid, preFiltered)
 	if self._destroyed or not self._running or not self._npcConnsStarted then
-		data:Destroy()
+		entry:Destroy()
 		return
 	end
-	self._npcSet[model] = data
+	self._npcSet[model] = entry
 	if dir then
 		self._npcDirOwners[model] = dir
 	end
@@ -1904,7 +1888,8 @@ function Manager:_activateDirectory(dir, useDescendants)
 			local stack   = { dir }
 			local top     = 1
 			local budget  = 0
-			local terrain = Workspace.Terrain
+			local cam     = Workspace.CurrentCamera
+			local localCh = self:GetLocalCharacter()
 
 			while top > 0 do
 				if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
@@ -1916,12 +1901,10 @@ function Manager:_activateDirectory(dir, useDescendants)
 				top        = top - 1
 
 				if isParented(node) or node == Workspace then
-					local cam      = Workspace.CurrentCamera
-					local localCh  = self:GetLocalCharacter()
 					local children = node:GetChildren()
 					for i = 1, #children do
 						local child = children[i]
-						if child ~= terrain and child ~= cam and child ~= localCh then
+						if child ~= Terrain and child ~= cam and child ~= localCh then
 							if child:IsA("Model") then
 								if not self._npcSet[child] and not self._customCharToPlayer[child] then
 									local hum = child:FindFirstChildOfClass("Humanoid")
@@ -1930,6 +1913,21 @@ function Manager:_activateDirectory(dir, useDescendants)
 											self:_finishRegisterNPC(child, dir, hum)
 										end
 										budget = budget + 8
+									elseif self._settings.NPC_REQUIRE_HUMANOID == false then
+										local filter = self._settings.NPC_FILTER
+										local accepted = false
+										if type(filter) == "function" then
+											local okF, resF = pcall(filter, child)
+											accepted = okF and resF == true
+										end
+										if accepted and not self:GetPlayerFromCharacter(child) then
+											self:_finishRegisterNPC(child, dir, nil, true)
+											budget = budget + 8
+										else
+											top        = top + 1
+											stack[top] = child
+											budget     = budget + 1
+										end
 									else
 										top        = top + 1
 										stack[top] = child
@@ -1951,6 +1949,8 @@ function Manager:_activateDirectory(dir, useDescendants)
 					if budget >= DESC_SCAN_SLICE and top > 0 then
 						budget = 0
 						task.wait()
+						cam     = Workspace.CurrentCamera
+						localCh = self:GetLocalCharacter()
 					end
 				end
 			end
@@ -1995,9 +1995,8 @@ function Manager:_activateDirectory(dir, useDescendants)
 
 					local cand = candidates[i]
 					if cand.Parent ~= nil then
-						local hadHum = cand:FindFirstChildOfClass("Humanoid") ~= nil
-						self:_registerNPC(cand, dir, true)
-						budget = budget + (hadHum and 8 or 1)
+						local registered = self:_registerNPC(cand, dir, true)
+						budget = budget + (registered and 8 or 1)
 					end
 
 					if budget >= BUDGET_LIMIT and i < count then
@@ -2054,30 +2053,12 @@ function Manager:_deactivateDirectoryInstance(instance)
 	end
 end
 
-local function refreshSinglePlayerObserver(pd, hasTarget)
-	if pd._tracked then
+local function refreshSingleEntryLimb(entry, hasTarget)
+	if entry and entry._tracked then
 		if hasTarget then
-			if pd._limbObserver then
-				pd._limbObserver:Refresh()
-			elseif pd._character then
-				pd:_setupLimbTracking(pd._character)
-			end
+			entry:RefreshLimb()
 		else
-			pd:_teardownLimbTracking()
-		end
-	end
-end
-
-local function refreshSingleNPCObserver(data, hasTarget)
-	if data._tracked then
-		if hasTarget then
-			if data._limbObserver then
-				data._limbObserver:Refresh()
-			else
-				data:_setupLimbTracking()
-			end
-		else
-			data:_teardownLimbTracking()
+			entry:_teardownLimbTracking(false)
 		end
 	end
 end
@@ -2091,28 +2072,29 @@ function Manager:_refreshAllLimbObservers()
 	local deferredPD = nil
 	local deferredND = nil
 
-	for _, pd in self._playerTable do
+	for _, slot in self._playerTable do
 		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
-		if pd._tracked then
+		local entry = slot._entry
+		if entry and entry._tracked then
 			if processed < LIMB_REFRESH_SYNC_CAP then
 				processed = processed + 1
-				refreshSinglePlayerObserver(pd, hasTarget)
+				refreshSingleEntryLimb(entry, hasTarget)
 			else
 				if not deferredPD then deferredPD = {} end
-				deferredPD[#deferredPD + 1] = pd
+				deferredPD[#deferredPD + 1] = slot
 			end
 		end
 	end
 
-	for _, data in self._npcSet do
+	for _, entry in self._npcSet do
 		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
-		if data._tracked then
+		if entry._tracked then
 			if processed < LIMB_REFRESH_SYNC_CAP then
 				processed = processed + 1
-				refreshSingleNPCObserver(data, hasTarget)
+				refreshSingleEntryLimb(entry, hasTarget)
 			else
 				if not deferredND then deferredND = {} end
-				deferredND[#deferredND + 1] = data
+				deferredND[#deferredND + 1] = entry
 			end
 		end
 	end
@@ -2125,9 +2107,9 @@ function Manager:_refreshAllLimbObservers()
 		if deferredPD then
 			for i = 1, #deferredPD do
 				if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
-				local pd = deferredPD[i]
-				if not pd._destroyed and self._playerTable[pd.player] == pd then
-					refreshSinglePlayerObserver(pd, self._limbPath ~= nil)
+				local slot = deferredPD[i]
+				if not slot._destroyed and self._playerTable[slot.player] == slot then
+					refreshSingleEntryLimb(slot._entry, self._limbPath ~= nil)
 					slice = slice + 1
 					if slice >= LIMB_REFRESH_SYNC_CAP then
 						slice = 0
@@ -2139,9 +2121,9 @@ function Manager:_refreshAllLimbObservers()
 		if deferredND then
 			for i = 1, #deferredND do
 				if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
-				local data = deferredND[i]
-				if not data._destroyed and self._npcSet[data.model] == data then
-					refreshSingleNPCObserver(data, self._limbPath ~= nil)
+				local entry = deferredND[i]
+				if not entry._destroyed and self._npcSet[entry.model] == entry then
+					refreshSingleEntryLimb(entry, self._limbPath ~= nil)
 					slice = slice + 1
 					if slice >= LIMB_REFRESH_SYNC_CAP then
 						slice = 0
@@ -2154,40 +2136,35 @@ function Manager:_refreshAllLimbObservers()
 end
 
 function Manager:_refreshAllRequireAnchor()
-	local req = self._settings.REQUIRE_ANCHOR ~= false
-
-	for _, pd in self._playerTable do
+	for _, slot in self._playerTable do
 		if self._destroyed or not self._running then return end
-		if pd._characterObserver then
-			pd._characterObserver:SetRequireAnchor(req)
+		if slot._entry then
+			slot._entry:SetRequireAnchor()
 		end
 	end
 
-	for _, data in self._npcSet do
+	for _, entry in self._npcSet do
 		if self._destroyed or not self._running then return end
-		if data._observer then
-			data._observer:SetRequireAnchor(req)
-		end
+		entry:SetRequireAnchor()
 	end
 end
 
 function Manager:_rescanNPCFilter()
 	if self._destroyed or not self._running or not self._npcConnsStarted then return end
 
-	local snapshot = {}
-	for model, data in self._npcSet do
-		snapshot[#snapshot + 1] = { model = model, data = data }
+	local snapshotModels = {}
+	for model in self._npcSet do
+		snapshotModels[#snapshotModels + 1] = model
 	end
 
 	local gen = self._generation
-	for i = 1, #snapshot do
+	for i = 1, #snapshotModels do
 		if not self._running or self._destroyed or not self._npcConnsStarted or self._generation ~= gen then
 			return
 		end
-		local item  = snapshot[i]
-		local model = item.model
-		local data  = item.data
-		if self._npcSet[model] == data then
+		local model = snapshotModels[i]
+		local data  = self._npcSet[model]
+		if data then
 			if not data:IsStructurallyValid() then
 				self:_unregisterNPC(model)
 			else
@@ -2230,12 +2207,12 @@ function Manager:_applyStoredCustomCharacters()
 				self._customCharToPlayer[model] = nil
 			end
 		elseif player ~= lp then
-			local pd = self._playerTable[player]
-			if not pd then
-				pd = PlayerData.new(self, player, model)
-				self._playerTable[player] = pd
+			local slot = self._playerTable[player]
+			if not slot then
+				slot = PlayerSlot.new(self, player, model)
+				self._playerTable[player] = slot
 			else
-				pd:_onCharacterAdded(model)
+				slot:_onCharacterAdded(model)
 			end
 		end
 	end
@@ -2290,11 +2267,11 @@ function Manager:_rescanPlayers()
 			if not pd then
 				local initChar = isCustom and self._customPlayerChars[p] or p.Character
 				if initChar and not isLiveInstance(initChar) then initChar = nil end
-				pd = PlayerData.new(self, p, initChar)
+				pd = PlayerSlot.new(self, p, initChar)
 				self._playerTable[p] = pd
 				changed = true
 			else
-				local wasTracked = pd._tracked
+				local wasTracked = pd._entry ~= nil and pd._entry._tracked == true
 				if not isCustom and p.Character then
 					pd:_onCharacterAdded(p.Character)
 				elseif isCustom then
@@ -2304,7 +2281,8 @@ function Manager:_rescanPlayers()
 					end
 				end
 				pd:EvaluateFilter()
-				if pd._tracked ~= wasTracked then
+				local nowTracked = pd._entry ~= nil and pd._entry._tracked == true
+				if nowTracked ~= wasTracked then
 					changed = true
 				end
 			end
@@ -2325,7 +2303,7 @@ function Manager:_startPlayerTracking()
 			local isCustom = self._settings.CUSTOM_CHARACTER_SYSTEM
 			local initChar = isCustom and self._customPlayerChars[p] or p.Character
 			if initChar and not isLiveInstance(initChar) then initChar = nil end
-			self._playerTable[p] = PlayerData.new(self, p, initChar)
+			self._playerTable[p] = PlayerSlot.new(self, p, initChar)
 		end
 	end, "PlayerAdded")
 
@@ -2350,7 +2328,7 @@ function Manager:_startPlayerTracking()
 		if p ~= lp and not self._playerTable[p] and isLiveInstance(p) then
 			local initChar = isCustom and self._customPlayerChars[p] or p.Character
 			if initChar and not isLiveInstance(initChar) then initChar = nil end
-			self._playerTable[p] = PlayerData.new(self, p, initChar)
+			self._playerTable[p] = PlayerSlot.new(self, p, initChar)
 		end
 	end
 
@@ -2358,22 +2336,10 @@ function Manager:_startPlayerTracking()
 		self:_applyStoredCustomCharacters()
 	end
 
-	task.spawn(function()
-		local stableCount = 0
-		for _attempt = 1, 5 do
-			task.wait(2)
-			if self._destroyed or not self._running or not self._playerConnsStarted
-				or self._playerGeneration ~= pgen then
-				return
-			end
-			if self:_rescanPlayers() then
-				stableCount = 0
-			else
-				stableCount = stableCount + 1
-				if stableCount >= 2 then
-					return
-				end
-			end
+	task.delay(2, function()
+		if not self._destroyed and self._running and self._playerConnsStarted
+			and self._playerGeneration == pgen then
+			self:_rescanPlayers()
 		end
 	end)
 end
@@ -2466,32 +2432,18 @@ end
 
 function Manager:Stop()
 	if self._destroyed or not self._running then return end
-	self._running          = false
-	self._limbRefreshToken = nil
+	self._running            = false
+	self._limbRefreshToken   = nil
+	self._customHealthPoller = false
 
 	self:_stopNPCTracking()
 	self:_stopPlayerTracking()
+	table.clear(self._customHealthGuards)
 
 	if self._connections then
 		self._connections:Destroy()
 		self._connections = nil
 	end
-end
-
-function Manager:Toggle(state)
-	if self._destroyed then return end
-	if type(state) == "boolean" then
-		if state then self:Start() else self:Stop() end
-	else
-		if self._running then self:Stop() else self:Start() end
-	end
-end
-
-function Manager:Restart()
-	if self._destroyed then return end
-	local wasRunning = self._running
-	self:Stop()
-	if wasRunning then self:Start() end
 end
 
 function Manager:AddDirectory(dir)
@@ -2595,9 +2547,31 @@ function Manager:Set(key, value)
 		return
 	end
 
-	if key == "FORCEFIELD_CHECK" or key == "STOP_TRACKING_ON_DEATH" or key == "DEATH_DETECT_METHOD" then
+	if key == "FORCEFIELD_CHECK" or key == "STOP_TRACKING_ON_DEATH"
+		or key == "DEATH_DETECT_METHOD" or key == "CUSTOM_HEALTH_CHECK" then
 		if self._running then
-			self:_refreshAllLimbObservers()
+			self:_refreshAllTargetGuards()
+		end
+		return
+	end
+
+	if key == "NPC_REQUIRE_HUMANOID" then
+		if self._running and self._npcConnsStarted then
+			if value == false then
+				for dir in self._dirUidMap do
+					if isLiveInstance(dir) and dir ~= Workspace then
+						local children = dir:GetChildren()
+						for i = 1, #children do
+							local cand = children[i]
+							if cand:IsA("Model") and not self._npcSet[cand] then
+								self:_registerNPC(cand, dir, true)
+							end
+						end
+					end
+				end
+			else
+				self:_rescanNPCFilter()
+			end
 		end
 		return
 	end
@@ -2611,21 +2585,21 @@ function Manager:Set(key, value)
 
 	if key == "CUSTOM_CHARACTER_SYSTEM" then
 		if self._running and self._playerConnsStarted then
-			for p, pd in self._playerTable do
+			for p, slot in self._playerTable do
 				if not self._running or self._destroyed then break end
-				pd:_updateCharacterModeSignals()
+				slot:UpdateCharacterModeSignals()
 				if not value then
 					if p.Character then
-						pd:_onCharacterAdded(p.Character)
-					elseif pd._character then
-						pd:_onCharacterRemoving(pd._character)
+						slot:_onCharacterAdded(p.Character)
+					elseif slot._character then
+						slot:_onCharacterRemoving(slot._character)
 					end
 				else
 					local customChar = self._customPlayerChars[p]
 					if customChar and isLiveInstance(customChar) then
-						pd:_onCharacterAdded(customChar)
-					elseif pd._character then
-						pd:_onCharacterRemoving(pd._character)
+						slot:_onCharacterAdded(customChar)
+					elseif slot._character then
+						slot:_onCharacterRemoving(slot._character)
 					end
 				end
 			end
@@ -2652,9 +2626,9 @@ function Manager:Set(key, value)
 	end
 
 	if key == "TEAM_MODE" and self._running then
-		for _, pd in self._playerTable do
+		for _, slot in self._playerTable do
 			if not self._running or self._destroyed then break end
-			pd:_updateTeamSignal()
+			slot:UpdateTeamSignal()
 		end
 	end
 
@@ -2732,11 +2706,11 @@ function Manager:RegisterPlayerCharacter(player, model)
 		return
 	end
 
-	local pd = self._playerTable[player]
-	if not pd then
-		self._playerTable[player] = PlayerData.new(self, player, model)
+	local slot = self._playerTable[player]
+	if not slot then
+		self._playerTable[player] = PlayerSlot.new(self, player, model)
 	else
-		pd:_onCharacterAdded(model)
+		slot:_onCharacterAdded(model)
 	end
 end
 
@@ -2759,7 +2733,10 @@ function Manager:Destroy()
 	self._localConns:Destroy()
 	table.clear(self._customPlayerChars)
 	table.clear(self._customCharToPlayer)
+	table.clear(self._customHealthGuards)
 	self._customLocalChar    = nil
+	self._localAnchor        = nil
+	self._localAnchorChar    = nil
 	self._sampleChar         = nil
 	self._lastEmittedRefChar = nil
 
@@ -2779,7 +2756,7 @@ setmetatable(Manager, {
 return {
 	Manager                = Manager,
 	ConnectionManager      = ConnectionManager,
-	resolvePathAsync       = resolvePathAsync,
 	normalizeDirectoryPath = normalizeDirectoryPath,
+	resolveCharacterRoot   = resolveCharacterRoot,
 	isLiveInstance         = isLiveInstance,
 }
