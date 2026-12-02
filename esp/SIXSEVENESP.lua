@@ -34,6 +34,11 @@ local function getLimbBlockedMap()
 	return blocked
 end
 
+local function getPlayerCache()
+	local limbData = globalEnv.limbExtenderData
+	return limbData and limbData.playerCache or nil
+end
+
 local COLOR_OUTLINE         = Color3.fromRGB(0, 0, 0)
 local COLOR_HEALTH_TRACK    = Color3.fromRGB(15, 15, 15)
 local DEFAULT_RIG_BBOX_SIZE = Vector3.new(4, 5.5, 2)
@@ -929,6 +934,13 @@ function SIXSEVENESP:GetMeta(model)
 		rootWorldFrame    = -100,
 		noFallbackRootAt  = 0,
 		staticBBoxSize    = staticBBoxSize,
+		hasResizedLimb    = false,
+		boxOffX           = 0,
+		boxOffY           = 0,
+		boxOffZ           = 0,
+		boxSizeX          = staticBBoxSize.X,
+		boxSizeY          = staticBBoxSize.Y,
+		boxSizeZ          = staticBBoxSize.Z,
 		occluded          = false,
 		occludeAt         = -freq + math.random(0, freq - 1),
 		ignoreList        = { model, nil },
@@ -1068,6 +1080,110 @@ local function compute3DBoxScalarCorners(cframe, size)
 
 	if not anyVisible then return nil end
 	return scratchCornerX, scratchCornerY, scratchValid
+end
+
+local function updateUnionOBB(meta, model, rootCF, playerCache)
+	local entry = playerCache and playerCache[model]
+	local limb  = entry and entry.Limb
+	if not (limb and limb.Parent ~= nil) then
+		meta.hasResizedLimb = false
+		return
+	end
+
+	local limbSize = entry._appliedSize or entry.TargetSize or limb.Size
+	if not limbSize then
+		meta.hasResizedLimb = false
+		return
+	end
+
+	local relCF = rootCF:ToObjectSpace(limb.CFrame)
+	local lx, ly, lz, m00, m01, m02, m10, m11, m12, m20, m21, m22 = relCF:GetComponents()
+
+	local hx, hy, hz = limbSize.X * 0.5, limbSize.Y * 0.5, limbSize.Z * 0.5
+	local ex = math.abs(m00) * hx + math.abs(m01) * hy + math.abs(m02) * hz
+	local ey = math.abs(m10) * hx + math.abs(m11) * hy + math.abs(m12) * hz
+	local ez = math.abs(m20) * hx + math.abs(m21) * hy + math.abs(m22) * hz
+
+	local baseSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
+	local bhx, bhy, bhz = baseSize.X * 0.5, baseSize.Y * 0.5, baseSize.Z * 0.5
+
+	local minX = math.min(-bhx, lx - ex)
+	local maxX = math.max( bhx, lx + ex)
+	local minY = math.min(-bhy, ly - ey)
+	local maxY = math.max( bhy, ly + ey)
+	local minZ = math.min(-bhz, lz - ez)
+	local maxZ = math.max( bhz, lz + ez)
+
+	meta.boxOffX = (minX + maxX) * 0.5
+	meta.boxOffY = (minY + maxY) * 0.5
+	meta.boxOffZ = (minZ + maxZ) * 0.5
+	meta.boxSizeX = maxX - minX
+	meta.boxSizeY = maxY - minY
+	meta.boxSizeZ = maxZ - minZ
+	meta.hasResizedLimb = true
+end
+
+local function projectOBBCorners(rootCF, offX, offY, offZ, sizeX, sizeY, sizeZ)
+	local rx, ry, rz, x0, y0, z0, x1, y1, z1, x2, y2, z2 = rootCF:GetComponents()
+	local cx = rx + x0 * offX + y0 * offY + z0 * offZ
+	local cy = ry + x1 * offX + y1 * offY + z1 * offZ
+	local cz = rz + x2 * offX + y2 * offY + z2 * offZ
+
+	local halfX, halfY, halfZ = sizeX * 0.5, sizeY * 0.5, sizeZ * 0.5
+	local hxx, hxy, hxz = x0 * halfX, x1 * halfX, x2 * halfX
+	local hyx, hyy, hyz = y0 * halfY, y1 * halfY, y2 * halfY
+	local hzx, hzy, hzz = z0 * halfZ, z1 * halfZ, z2 * halfZ
+
+	local nxx, nxy, nxz = cx - hxx, cy - hxy, cz - hxz
+	local pxx, pxy, pxz = cx + hxx, cy + hxy, cz + hxz
+
+	local any3D   = false
+	local inFront = 0
+	local minSX, maxSX =  math.huge, -math.huge
+	local minSY, maxSY =  math.huge, -math.huge
+
+	local function pushCorner(idx, wx, wy, wz)
+		local sx, sy, depth, onScr = projectScalars(wx, wy, wz)
+		local isOk = onScr and depth > 0
+		scratchCornerX[idx] = sx // 1
+		scratchCornerY[idx] = sy // 1
+		scratchValid[idx]   = isOk
+		if isOk then
+			any3D = true
+		end
+		if depth > 0 then
+			inFront = inFront + 1
+			if sx < minSX then minSX = sx end
+			if sx > maxSX then maxSX = sx end
+			if sy < minSY then minSY = sy end
+			if sy > maxSY then maxSY = sy end
+		end
+	end
+
+	pushCorner(1, nxx - hyx - hzx, nxy - hyy - hzy, nxz - hyz - hzz)
+	pushCorner(2, nxx + hyx - hzx, nxy + hyy - hzy, nxz + hyz - hzz)
+	pushCorner(3, nxx + hyx + hzx, nxy + hyy + hzy, nxz + hyz + hzz)
+	pushCorner(4, nxx - hyx + hzx, nxy - hyy + hzy, nxz - hyz + hzz)
+	pushCorner(5, pxx - hyx - hzx, pxy - hyy - hzy, pxz - hyz - hzz)
+	pushCorner(6, pxx + hyx - hzx, pxy + hyy - hzy, pxz + hyz - hzz)
+	pushCorner(7, pxx + hyx + hzx, pxy + hyy + hzy, pxz + hyz + hzz)
+	pushCorner(8, pxx - hyx + hzx, pxy - hyy + hzy, pxz - hyz + hzz)
+
+	local has2D = false
+	local bx1, by1, bx2, by2 = 0, 0, 0, 0
+	if inFront > 0 then
+		bx1 = math.clamp(minSX, -vpX, vpX * 2) // 1
+		by1 = math.clamp(minSY, -vpY, vpY * 2) // 1
+		bx2 = math.clamp(maxSX, -vpX, vpX * 2) // 1
+		by2 = math.clamp(maxSY, -vpY, vpY * 2) // 1
+		if bx2 >= 0 and bx1 <= vpX and by2 >= 0 and by1 <= vpY then
+			if bx2 < bx1 + 2 then bx2 = bx1 + 2 end
+			if by2 < by1 + 2 then by2 = by1 + 2 end
+			has2D = true
+		end
+	end
+
+	return has2D, bx1, by1, bx2, by2, any3D
 end
 
 function SIXSEVENESP:IsObstructedThrottled(px, py, pz, model, localChar, meta, frame)
@@ -1671,10 +1787,11 @@ function SIXSEVENESP:RenderStep(dt)
 	local flagsMed     = flagsTable.Medium
 	local flagsFar     = flagsTable.Far
 
-	local toUntrack = self._toUntrack
-	local untrackN  = 0
-	local models    = self._models
-	local metas     = self._metas
+	local toUntrack   = self._toUntrack
+	local untrackN    = 0
+	local models      = self._models
+	local metas       = self._metas
+	local playerCache = getPlayerCache()
 
 	for i = 1, count do
 		local model = models[i]
@@ -1716,6 +1833,7 @@ function SIXSEVENESP:RenderStep(dt)
 							meta.px, meta.py, meta.pz = rx, ry, rz
 							meta.ux, meta.uy, meta.uz = ux, uy, uz
 							meta.rootWorldFrame = frame
+							updateUnionOBB(meta, model, rootCF, playerCache)
 						end
 
 						local px, py, pz = meta.px, meta.py, meta.pz
@@ -1742,7 +1860,7 @@ function SIXSEVENESP:RenderStep(dt)
 							end
 
 							local _, _, rootDepth, rootOnScreen = projectScalars(px, py, pz)
-							local potentiallyOnScreen = (rootOnScreen and rootDepth > 0) or flags.Box3D
+							local potentiallyOnScreen = (rootOnScreen and rootDepth > 0) or flags.Box3D or meta.hasResizedLimb
 
 							local obstructed = false
 							if potentiallyOnScreen then
@@ -1750,17 +1868,31 @@ function SIXSEVENESP:RenderStep(dt)
 							end
 
 							if not obstructed and (potentiallyOnScreen or useOffscreen or (flags.Tracer and offTracer)) then
-								local bboxSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
-								local hasBox, bx1, by1, bx2, by2 = compute2DBoxBounds(bboxSize, px, py, pz, meta.ux, meta.uy, meta.uz, rootDepth, rootOnScreen)
-
-								if flags.Box and hasBox then
-									self:_draw2DBoxFast(bx1, by1, bx2, by2, cfgColor)
-								end
-
-								if flags.Box3D then
-									local cxArr, cyArr, valid = compute3DBoxScalarCorners(rootCF, bboxSize)
-									if cxArr then
-										self:_draw3DBoxFast(cxArr, cyArr, valid, cfgBox3DCol)
+								local hasBox, bx1, by1, bx2, by2
+								if meta.hasResizedLimb then
+									local any3D
+									hasBox, bx1, by1, bx2, by2, any3D = projectOBBCorners(
+										rootCF,
+										meta.boxOffX, meta.boxOffY, meta.boxOffZ,
+										meta.boxSizeX, meta.boxSizeY, meta.boxSizeZ
+									)
+									if flags.Box and hasBox then
+										self:_draw2DBoxFast(bx1, by1, bx2, by2, cfgColor)
+									end
+									if flags.Box3D and any3D then
+										self:_draw3DBoxFast(scratchCornerX, scratchCornerY, scratchValid, cfgBox3DCol)
+									end
+								else
+									local bboxSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
+									hasBox, bx1, by1, bx2, by2 = compute2DBoxBounds(bboxSize, px, py, pz, meta.ux, meta.uy, meta.uz, rootDepth, rootOnScreen)
+									if flags.Box and hasBox then
+										self:_draw2DBoxFast(bx1, by1, bx2, by2, cfgColor)
+									end
+									if flags.Box3D then
+										local cxArr, cyArr, valid = compute3DBoxScalarCorners(rootCF, bboxSize)
+										if cxArr then
+											self:_draw3DBoxFast(cxArr, cyArr, valid, cfgBox3DCol)
+										end
 									end
 								end
 
