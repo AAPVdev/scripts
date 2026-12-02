@@ -133,8 +133,6 @@ local NON_HRP_ROOT_PRIORITY    = -127
 local DIST_MAX_PAD             = 5
 local DIST_MIN_FACTOR          = 0.1
 local MIN_LIMB_AXIS            = 0.05
-local ESP_RETRY_LIMIT          = 30
-local ESP_RETRY_INTERVAL       = 0.1
 
 local READ_SPECIAL_CHANGED  = 1
 local READ_SPECIAL_PROP_SIG = 2
@@ -316,6 +314,7 @@ local SCHEMA = {
 	REQUIRE_ANCHOR             = { default = true,    kind = "manager",  manager = "REQUIRE_ANCHOR" },
 	NPC_REQUIRE_HUMANOID       = { default = true,    kind = "manager",  manager = "NPC_REQUIRE_HUMANOID" },
 	CUSTOM_HEALTH_CHECK        = { default = nil,     kind = "manager",  manager = "CUSTOM_HEALTH_CHECK" },
+	CUSTOM_DEATH_EVENTS        = { default = false,   kind = "manager",  manager = "CUSTOM_DEATH_EVENTS" },
 	NPC_SPAWN_WAIT_TIMEOUT     = { default = 5,       kind = "manager",  manager = "NPC_SPAWN_WAIT_TIMEOUT" },
 	WARN_ON_CALLBACK_ERROR     = { default = true,    kind = "manager",  manager = "WARN_ON_CALLBACK_ERROR" },
 	ON_CALLBACK_ERROR          = { default = nil,     kind = "manager",  manager = "ON_CALLBACK_ERROR" },
@@ -1511,47 +1510,51 @@ function LimbExtender:_syncLimbProperties(entry, limb, resetWatchdogs, cachedLoc
 	end
 end
 
+function LimbExtender:_cancelESPRetry(char)
+	local conn = self._espRetryConns[char]
+	if conn then
+		self._espRetryConns[char] = nil
+		if conn.Connected then
+			conn:Disconnect()
+		end
+	end
+end
+
 function LimbExtender:_enqueueESPRetry(char)
-	if not char or self._espRetryQueue[char] then return end
-	self._espRetryQueue[char] = 0
-	if self._espRetryActive then return end
-	self._espRetryActive = true
+	if not char or self._espRetryConns[char] then return end
+	if not self._running or self._destroyed or not self._settings.ESP or not self._ESP then return end
+
+	if char.Parent ~= nil then
+		local anchor = self._targetAnchors[char]
+		local hum    = self._targetHumanoids[char]
+		if self._ESP:Track(char, anchor, hum) then
+			return
+		end
+	end
 
 	local runId = self._runId
-	task.spawn(function()
-		while self._running and not self._destroyed and self._runId == runId and self._settings.ESP and self._ESP do
-			if next(self._espRetryQueue) == nil then
-				break
-			end
-			task.wait(ESP_RETRY_INTERVAL)
-			if not (self._running and not self._destroyed and self._runId == runId and self._settings.ESP and self._ESP) then
-				break
-			end
+	self._espRetryConns[char] = char.AncestryChanged:Connect(function()
+		if self._destroyed or not self._running or self._runId ~= runId
+			or self._trackedTargets[char] == nil or not self._settings.ESP or not self._ESP then
+			self:_cancelESPRetry(char)
+			return
+		end
+		if char.Parent ~= nil then
 			local prevId = beginElevated()
-			for model, attempts in self._espRetryQueue do
-				if not model or not model.Parent or self._trackedTargets[model] == nil then
-					self._espRetryQueue[model] = nil
-				else
-					local anchor = self._targetAnchors[model]
-					local hum    = self._targetHumanoids[model]
-					if (not anchor or not anchor.Parent) and self._manager and type(self._manager.GetTargetContext) == "function" then
-						local a, h = self._manager:GetTargetContext(model)
-						anchor = a or anchor
-						hum    = h or hum
-						self._targetAnchors[model]   = anchor
-						self._targetHumanoids[model] = hum
-					end
-					if self._ESP:Track(model, anchor, hum) or attempts + 1 >= ESP_RETRY_LIMIT then
-						self._espRetryQueue[model] = nil
-					else
-						self._espRetryQueue[model] = attempts + 1
-					end
-				end
+			local anchor = self._targetAnchors[char]
+			local hum    = self._targetHumanoids[char]
+			if (not anchor or not anchor.Parent) and self._manager and type(self._manager.GetTargetContext) == "function" then
+				local a, h = self._manager:GetTargetContext(char)
+				anchor = a or anchor
+				hum    = h or hum
+				self._targetAnchors[char]   = anchor
+				self._targetHumanoids[char] = hum
+			end
+			if self._ESP:Track(char, anchor, hum) then
+				self:_cancelESPRetry(char)
 			end
 			endElevated(prevId)
 		end
-		table.clear(self._espRetryQueue)
-		self._espRetryActive = false
 	end)
 end
 
@@ -1580,7 +1583,7 @@ function LimbExtender:_attachVisuals(char, anchor, hum)
 end
 
 function LimbExtender:_detachVisuals(char)
-	self._espRetryQueue[char] = nil
+	self:_cancelESPRetry(char)
 	if self._ESP then
 		self._ESP:Untrack(char)
 	end
@@ -1727,8 +1730,12 @@ function LimbExtender:_stopDynamicLoop()
 end
 
 function LimbExtender:_stopAuxQueues()
-	table.clear(self._espRetryQueue)
-	self._espRetryActive = false
+	for _, conn in self._espRetryConns do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(self._espRetryConns)
 end
 
 function LimbExtender:_syncESP(skipSet)
@@ -1762,7 +1769,7 @@ function LimbExtender:_syncESP(skipSet)
 			s.ESP = false
 		end
 	elseif self._ESP then
-		table.clear(self._espRetryQueue)
+		self:_stopAuxQueues()
 		self._ESP:Destroy()
 		self._ESP = nil
 	end
@@ -1830,7 +1837,7 @@ function LimbExtender:_teardownAllTargets()
 	self._cacheCount = 0
 	limbData._active = false
 
-	table.clear(self._espRetryQueue)
+	self:_stopAuxQueues()
 	if self._ESP then
 		if type(self._ESP.ClearCharacters) == "function" then
 			self._ESP:ClearCharacters()
@@ -2235,8 +2242,7 @@ function LimbExtender.new(userSettings)
 		_dynamicScaleActive  = false,
 		_nextDynamicUpdate   = 0,
 		_scaleCursor         = 1,
-		_espRetryQueue       = {},
-		_espRetryActive      = false,
+		_espRetryConns       = {},
 		_customLocalChar     = nil,
 		_sampleChar          = nil,
 		_fallbackRefBindable = nil,
@@ -2599,6 +2605,15 @@ function LimbExtender:UnregisterPlayerCharacter(player, model)
 	local prevId = beginElevated()
 	self._manager:UnregisterPlayerCharacter(player, model)
 	endElevated(prevId)
+end
+
+function LimbExtender:SetTargetDead(model, isDead)
+	if self._destroyed then return end
+	if self._manager and type(self._manager.SetTargetDead) == "function" then
+		local prevId = beginElevated()
+		self._manager:SetTargetDead(model, isDead)
+		endElevated(prevId)
+	end
 end
 
 function LimbExtender:NewConnectionManager()
