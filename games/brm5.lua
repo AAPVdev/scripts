@@ -92,6 +92,7 @@ local actorByModel     = setmetatable({}, { __mode = "k" })
 local actorMaxHealth   = setmetatable({}, { __mode = "k" })
 local registeredOwners = setmetatable({}, { __mode = "k" })
 local playerModels     = setmetatable({}, { __mode = "kv" })
+local hookedDiedMts    = {}
 
 local scratchStaleModels = {}
 local scratchStaleOwners = {}
@@ -147,12 +148,40 @@ local function unregisterModel(model, player)
 	end
 end
 
+local function hookActorDied(actor)
+	local mt = type(actor) == "table" and getmetatable(actor) or nil
+	if type(mt) ~= "table" or hookedDiedMts[mt] then return end
+	local origDied = rawget(mt, "Died")
+	if type(origDied) ~= "function" then return end
+	hookedDiedMts[mt] = origDied
+	mt.Died = function(selfActor, ...)
+		local res = origDied(selfActor, ...)
+		if not extender._destroyed and type(selfActor) == "table" then
+			local char = selfActor.Character
+			if char and type(extender.SetTargetDead) == "function" then
+				extender:SetTargetDead(char, true)
+			end
+		end
+		return res
+	end
+end
+
+local function uninstallDiedHooks()
+	for mt, origDied in hookedDiedMts do
+		mt.Died = origDied
+	end
+	table.clear(hookedDiedMts)
+end
+
 local function registerActor(actor)
 	if type(actor) ~= "table" or extender._destroyed then return end
 	local model = actor.Character
 	if typeof(model) ~= "Instance" or model.Parent == nil then return end
 
 	actorByModel[model] = actor
+	if isExtenderRunning() then
+		hookActorDied(actor)
+	end
 
 	local owner = actor.Owner
 	local isLP  = actor.IsLocalPlayer == true
@@ -355,6 +384,7 @@ end
 
 local function cleanup()
 	uninstallActorHook()
+	uninstallDiedHooks()
 	worldConns:DisconnectAll()
 	bootConns:DisconnectAll()
 	if boundWorldDir and not extender._destroyed and type(extender.RemoveDirectory) == "function" then
@@ -365,6 +395,7 @@ local function cleanup()
 		extender:Set("NPC_REQUIRE_HUMANOID", savedSettings.NPC_REQUIRE_HUMANOID)
 		extender:Set("NPC_FILTER", savedSettings.NPC_FILTER)
 		extender:Set("CUSTOM_HEALTH_CHECK", savedSettings.CUSTOM_HEALTH_CHECK)
+		extender:Set("CUSTOM_DEATH_EVENTS", savedSettings.CUSTOM_DEATH_EVENTS)
 		if savedSettings.wroteESPHealthResolver then
 			extender:Set("ESP_HEALTH_RESOLVER", savedSettings.ESP_HEALTH_RESOLVER)
 		end
@@ -387,6 +418,7 @@ local function setup()
 			NPC_REQUIRE_HUMANOID   = extender:Get("NPC_REQUIRE_HUMANOID"),
 			NPC_FILTER             = extender:Get("NPC_FILTER"),
 			CUSTOM_HEALTH_CHECK    = extender:Get("CUSTOM_HEALTH_CHECK"),
+			CUSTOM_DEATH_EVENTS    = extender:Get("CUSTOM_DEATH_EVENTS"),
 			ESP_HEALTH_RESOLVER    = prevResolver,
 			wroteESPHealthResolver = prevResolver == nil,
 		}
@@ -394,6 +426,7 @@ local function setup()
 	extender:Set("NPC_REQUIRE_HUMANOID", false)
 	extender:Set("NPC_FILTER", isBRM5AICharacter)
 	extender:Set("CUSTOM_HEALTH_CHECK", brm5HealthCheck)
+	extender:Set("CUSTOM_DEATH_EVENTS", true)
 	if savedSettings.wroteESPHealthResolver then
 		extender:Set("ESP_HEALTH_RESOLVER", brm5ESPHealthResolver)
 	end
