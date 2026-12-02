@@ -102,6 +102,7 @@ if not (WorldService and ReplicatorService) then
 end
 
 local actorByModel     = setmetatable({}, { __mode = "k" })
+local actorMaxHealth   = setmetatable({}, { __mode = "k" })
 local registeredOwners = setmetatable({}, { __mode = "k" })
 local playerModels     = setmetatable({}, { __mode = "kv" })
 
@@ -130,7 +131,7 @@ local function isLive(inst)
 end
 
 local function isValidPlayer(player)
-	return player ~= nil and player.Parent == Players
+	return typeof(player) == "Instance" and player.Parent ~= nil and player.ClassName == "Player"
 end
 
 local function unregisterModel(model, player)
@@ -142,7 +143,8 @@ local function unregisterModel(model, player)
 	if actor then
 		local actors = ReplicatorService.Actors
 		if not (type(actors) == "table" and actor.UID ~= nil and actors[actor.UID] == actor) then
-			actorByModel[model] = nil
+			actorByModel[model]   = nil
+			actorMaxHealth[actor] = nil
 		end
 	end
 	if player and playerModels[player] == model then
@@ -265,7 +267,7 @@ local function customGetPlayer(model)
 	local actor = actorByModel[model]
 	if actor then
 		local owner = actor.Owner
-		if owner ~= nil and owner.Parent == Players then
+		if isValidPlayer(owner) then
 			return owner
 		end
 	end
@@ -278,14 +280,19 @@ local function isBRM5AICharacter(model)
 	return actor ~= nil and actor.Owner == nil and not actor.IsLocalPlayer
 end
 
+local function isActorDead(actor)
+	if actor.Alive == false then return true end
+	local state = actor.CurrentState
+	if type(state) == "table" and state.Dead ~= nil then return true end
+	local h = actor.Health
+	return type(h) == "number" and h <= 0
+end
+
 local function brm5HealthCheck(model)
 	if not model or model.Parent == nil then return false end
 	local actor = actorByModel[model]
 	if actor then
-		if actor.Alive == false then return false end
-		local h = actor.Health
-		if type(h) == "number" and h <= 0 then return false end
-		return true
+		return not isActorDead(actor)
 	end
 	local hum = model:FindFirstChildOfClass("Humanoid")
 	return not hum or hum.Health > 0
@@ -295,10 +302,19 @@ local function brm5ESPHealthResolver(model)
 	if not model or model.Parent == nil then return nil, nil end
 	local actor = actorByModel[model]
 	if actor then
+		local maxH = actor.MaxHealth
+		if type(maxH) ~= "number" or maxH <= 0 then
+			local prev = actorMaxHealth[actor] or 100
+			local h    = actor.Health
+			maxH = (type(h) == "number" and h > prev) and h or prev
+			actorMaxHealth[actor] = maxH
+		end
+		if isActorDead(actor) then
+			return 0, maxH
+		end
 		local h = actor.Health
 		if type(h) == "number" then
-			local maxH = actor.MaxHealth
-			return h, (type(maxH) == "number" and maxH > 0) and maxH or 100
+			return math.max(0, h), maxH
 		end
 	end
 	return nil, nil
@@ -362,6 +378,7 @@ local function cleanup()
 		extender:Set("NPC_REQUIRE_HUMANOID", savedSettings.NPC_REQUIRE_HUMANOID)
 		extender:Set("NPC_FILTER", savedSettings.NPC_FILTER)
 		extender:Set("CUSTOM_HEALTH_CHECK", savedSettings.CUSTOM_HEALTH_CHECK)
+		extender:Set("DEATH_DETECT_METHOD", savedSettings.DEATH_DETECT_METHOD)
 		if savedSettings.wroteESPHealthResolver then
 			extender:Set("ESP_HEALTH_RESOLVER", savedSettings.ESP_HEALTH_RESOLVER)
 		end
@@ -369,6 +386,7 @@ local function cleanup()
 	end
 	table.clear(registeredOwners)
 	table.clear(actorByModel)
+	table.clear(actorMaxHealth)
 	table.clear(playerModels)
 	table.clear(scratchStaleModels)
 	table.clear(scratchStaleOwners)
@@ -383,6 +401,7 @@ local function setup()
 			NPC_REQUIRE_HUMANOID   = extender:Get("NPC_REQUIRE_HUMANOID"),
 			NPC_FILTER             = extender:Get("NPC_FILTER"),
 			CUSTOM_HEALTH_CHECK    = extender:Get("CUSTOM_HEALTH_CHECK"),
+			DEATH_DETECT_METHOD    = extender:Get("DEATH_DETECT_METHOD"),
 			ESP_HEALTH_RESOLVER    = prevResolver,
 			wroteESPHealthResolver = prevResolver == nil,
 		}
@@ -390,6 +409,7 @@ local function setup()
 	extender:Set("NPC_REQUIRE_HUMANOID", false)
 	extender:Set("NPC_FILTER", isBRM5AICharacter)
 	extender:Set("CUSTOM_HEALTH_CHECK", brm5HealthCheck)
+	extender:Set("DEATH_DETECT_METHOD", "Custom")
 	if savedSettings.wroteESPHealthResolver then
 		extender:Set("ESP_HEALTH_RESOLVER", brm5ESPHealthResolver)
 	end
