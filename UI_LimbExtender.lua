@@ -13,6 +13,7 @@ local function clearDropdownRefs()
 	uiLE.blacklistTeamsDropdown   = nil
 	uiLE.whitelistPlayersDropdown = nil
 	uiLE.blacklistPlayersDropdown = nil
+	uiLE.npcDirsDropdown          = nil
 end
 
 local function destroyActiveUI()
@@ -164,9 +165,9 @@ local okBoot, bootErr = pcall(function()
 		return nil
 	end
 
-	local initialVersion       = loadUIVersion()
-	local initialLibURL        = initialVersion == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
-	local prefetchedLibSources = {}
+	local initialVersion   = loadUIVersion()
+	local initialLibURL    = initialVersion == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
+	local prefetchedLibFns = {}
 
 	local limbExtenderURLs = {
 		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua",
@@ -200,9 +201,9 @@ local okBoot, bootErr = pcall(function()
 		end
 
 		spawnFetch(function()
-			local src = fetchLuaSource({ initialLibURL })
-			if src then
-				prefetchedLibSources[initialVersion] = src
+			local _, fn = fetchLuaSource({ initialLibURL })
+			if fn then
+				prefetchedLibFns[initialVersion] = fn
 			end
 		end)
 
@@ -258,11 +259,6 @@ local okBoot, bootErr = pcall(function()
 			return ctrl:IsRunning()
 		end
 		return ctrl._running == true
-	end
-
-	local function getLodFlag(key, field)
-		local t = ctrl:Get(key)
-		return type(t) == "table" and t[field]
 	end
 
 	local function setLodFlag(key, field, value)
@@ -451,16 +447,44 @@ local okBoot, bootErr = pcall(function()
 		return path
 	end
 
-	local charAddedConn, charDescConn
+	local scannerConns = (type(ctrl.NewConnectionManager) == "function" and ctrl:NewConnectionManager()) or (function()
+		local map = {}
+		return {
+			Connect = function(_, sig, fn, label)
+				if not sig or not fn then return nil end
+				local c = sig:Connect(fn)
+				if label ~= nil then
+					if map[label] and map[label].Connected then map[label]:Disconnect() end
+					map[label] = c
+				else
+					map[c] = c
+				end
+				return c
+			end,
+			Disconnect = function(_, label)
+				local c = map[label]
+				if c then
+					map[label] = nil
+					if c.Connected then c:Disconnect() end
+				end
+			end,
+			DisconnectAll = function()
+				for _, c in map do
+					if c and c.Connected then c:Disconnect() end
+				end
+				table.clear(map)
+			end,
+			Destroy = function(self)
+				self:DisconnectAll()
+			end,
+		}
+	end)()
 
 	local function scanCharacter(character)
 		if character and character == lastScannedChar and character.Parent ~= nil then
 			return
 		end
-		if charDescConn then
-			charDescConn:Disconnect()
-			charDescConn = nil
-		end
+		scannerConns:Disconnect("CharDesc")
 		lastScannedChar = character
 		if not character then return end
 
@@ -482,11 +506,13 @@ local okBoot, bootErr = pcall(function()
 			for i = 1, #children do
 				local child = children[i]
 				if not child:IsA("Accoutrement") and not child:IsA("Tool") then
-					local fullPath = prefix == "" and child.Name or (prefix .. "." .. child.Name)
-					if child:IsA("BasePart") then
-						insertLimbName(fullPath)
-					end
-					if child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") then
+					local isPart = child:IsA("BasePart")
+					local isContainer = isPart or child:IsA("Model") or child:IsA("Folder")
+					if isContainer then
+						local fullPath = prefix == "" and child.Name or (prefix .. "." .. child.Name)
+						if isPart then
+							insertLimbName(fullPath)
+						end
 						top              = top + 1
 						nodeStack[top]   = child
 						prefixStack[top] = fullPath
@@ -497,24 +523,30 @@ local okBoot, bootErr = pcall(function()
 
 		refreshLimbDropdownNow()
 
-		charDescConn = character.DescendantAdded:Connect(function(desc)
+		scannerConns:Connect(character.DescendantAdded, function(desc)
 			if not character.Parent or not desc:IsA("BasePart") then return end
 			if desc.Parent == character and scannedLimbSet[desc.Name] then return end
 			local path = resolveValidLimbPath(desc, character)
 			if path then
 				registerLimb(path)
 			end
-		end)
+		end, "CharDesc")
 	end
 
 	local function InitializeLimbScanning()
-		if charAddedConn then
-			charAddedConn:Disconnect()
-			charAddedConn = nil
-		end
+		scannerConns:Disconnect("CharAdded")
+		scannerConns:Disconnect("CharDesc")
 		lastScannedChar = nil
 		if type(ctrl.OnReferenceCharacterChanged) == "function" then
-			charAddedConn = ctrl:OnReferenceCharacterChanged(scanCharacter)
+			local refSig = ctrl.ReferenceCharacterChanged
+			if typeof(refSig) == "RBXScriptSignal" then
+				scannerConns:Connect(refSig, scanCharacter, "CharAdded")
+			else
+				local c = ctrl:OnReferenceCharacterChanged(scanCharacter)
+				if c then
+					scannerConns:Connect({ Connect = function(_, fn) return c end }, function() end, "CharAdded")
+				end
+			end
 			local current = ctrl:GetReferenceCharacter()
 			if current then
 				scanCharacter(current)
@@ -522,7 +554,7 @@ local okBoot, bootErr = pcall(function()
 		else
 			local lp = localPlayer
 			if lp then
-				charAddedConn = lp.CharacterAdded:Connect(scanCharacter)
+				scannerConns:Connect(lp.CharacterAdded, scanCharacter, "CharAdded")
 				if lp.Character then
 					scanCharacter(lp.Character)
 				end
@@ -578,17 +610,16 @@ local okBoot, bootErr = pcall(function()
 		refreshTeamDropdownsNow()
 	end
 
-	local teamsAddedConn, teamsRemovedConn
 	local function InitializeTeamScanning()
-		if teamsAddedConn then teamsAddedConn:Disconnect(); teamsAddedConn = nil end
-		if teamsRemovedConn then teamsRemovedConn:Disconnect(); teamsRemovedConn = nil end
+		scannerConns:Disconnect("TeamsAdded")
+		scannerConns:Disconnect("TeamsRemoved")
 		scanTeams()
-		teamsAddedConn = TeamsService.ChildAdded:Connect(function(child)
+		scannerConns:Connect(TeamsService.ChildAdded, function(child)
 			if child:IsA("Team") then registerTeam(child.Name) end
-		end)
-		teamsRemovedConn = TeamsService.ChildRemoved:Connect(function(child)
+		end, "TeamsAdded")
+		scannerConns:Connect(TeamsService.ChildRemoved, function(child)
 			if child:IsA("Team") then unregisterTeam(child.Name) end
-		end)
+		end, "TeamsRemoved")
 	end
 
 	local scannedPlayers      = {}
@@ -652,28 +683,22 @@ local okBoot, bootErr = pcall(function()
 		refreshPlayerDropdownsNow()
 	end
 
-	local playerAddedConn, playerRemovingConn
 	local function InitializePlayerScanning()
-		if playerAddedConn then playerAddedConn:Disconnect(); playerAddedConn = nil end
-		if playerRemovingConn then playerRemovingConn:Disconnect(); playerRemovingConn = nil end
+		scannerConns:Disconnect("PlayerAdded")
+		scannerConns:Disconnect("PlayerRemoving")
 		scanPlayers()
-		playerAddedConn = Players.PlayerAdded:Connect(function(player)
+		scannerConns:Connect(Players.PlayerAdded, function(player)
 			if player ~= localPlayer then
 				registerPlayer(player)
 			end
-		end)
-		playerRemovingConn = Players.PlayerRemoving:Connect(function(player)
+		end, "PlayerAdded")
+		scannerConns:Connect(Players.PlayerRemoving, function(player)
 			unregisterPlayer(player)
-		end)
+		end, "PlayerRemoving")
 	end
 
 	uiLE._cleanupScanners = function()
-		if charDescConn then charDescConn:Disconnect(); charDescConn = nil end
-		if charAddedConn then charAddedConn:Disconnect(); charAddedConn = nil end
-		if teamsAddedConn then teamsAddedConn:Disconnect(); teamsAddedConn = nil end
-		if teamsRemovedConn then teamsRemovedConn:Disconnect(); teamsRemovedConn = nil end
-		if playerAddedConn then playerAddedConn:Disconnect(); playerAddedConn = nil end
-		if playerRemovingConn then playerRemovingConn:Disconnect(); playerRemovingConn = nil end
+		scannerConns:Destroy()
 		lastScannedChar = nil
 	end
 
@@ -682,6 +707,8 @@ local okBoot, bootErr = pcall(function()
 			uiLE._cleanupScanners()
 			uiLE._cleanupScanners = nil
 		end
+		table.clear(limbLowerCache)
+		table.clear(limbPriorityCache)
 		destroyActiveUI()
 		if uiLE.gcontroller then
 			pcall(uiLE.gcontroller.Destroy, uiLE.gcontroller)
@@ -706,7 +733,10 @@ local okBoot, bootErr = pcall(function()
 
 	local BULLET = "\226\128\162 "
 
-	globalEnv.ChangelogHelper = (function()
+	local function ensureChangelogHelper()
+		if globalEnv.ChangelogHelper then
+			return globalEnv.ChangelogHelper
+		end
 		local M          = {}
 		local changelogs = {}
 		local tabHandle  = nil
@@ -807,8 +837,35 @@ local okBoot, bootErr = pcall(function()
 			return t
 		end
 
+		local function parseFullSemver(v)
+			if not v then return nil end
+			local major, minor, patch = normalizeVersion(v):match("^(%d+)%.(%d+)%.?(%d*)$")
+			return tonumber(major), tonumber(minor), tonumber(patch) or 0
+		end
+
+		local function significant(oldV, newV)
+			if not newV then return false end
+			if not oldV then return true end
+			local o1, o2 = parseFullSemver(oldV)
+			local n1, n2 = parseFullSemver(newV)
+			if not (o1 and n1) then return true end
+			if n1 > o1 then return true end
+			if (n2 and o2) and n2 > o2 then return true end
+			return false
+		end
+
 		M.add = function(entry)
 			table.insert(changelogs, 1, entry or {})
+			tabHandle = nil
+		end
+
+		M.setEntries = function(entries)
+			table.clear(changelogs)
+			if type(entries) == "table" then
+				for i = 1, #entries do
+					changelogs[i] = entries[i] or {}
+				end
+			end
 			tabHandle = nil
 		end
 
@@ -831,23 +888,6 @@ local okBoot, bootErr = pcall(function()
 				if okGet and gotVal ~= nil then
 					wantPopups = gotVal
 				end
-			end
-
-			local function parseFullSemver(v)
-				if not v then return nil end
-				local major, minor, patch = normalizeVersion(v):match("^(%d+)%.(%d+)%.?(%d*)$")
-				return tonumber(major), tonumber(minor), tonumber(patch) or 0
-			end
-
-			local function significant(oldV, newV)
-				if not newV then return false end
-				if not oldV then return true end
-				local o1, o2 = parseFullSemver(oldV)
-				local n1, n2 = parseFullSemver(newV)
-				if not (o1 and n1) then return true end
-				if n1 > o1 then return true end
-				if (n2 and o2) and n2 > o2 then return true end
-				return false
 			end
 
 			if seen == latest then return end
@@ -890,15 +930,15 @@ local okBoot, bootErr = pcall(function()
 		end
 
 		M.list = function() return changelogs end
+		globalEnv.ChangelogHelper = M
 		return M
-	end)()
+	end
 
 	local function loadRemoteChangelogs()
+		local ch     = ensureChangelogHelper()
 		local cached = uiLE._cachedChangelogData
 		if type(cached) == "table" then
-			for i = #cached, 1, -1 do
-				globalEnv.ChangelogHelper.add(cached[i])
-			end
+			ch.setEntries(cached)
 			return true
 		end
 
@@ -907,14 +947,48 @@ local okBoot, bootErr = pcall(function()
 			local success, data = pcall(HttpService.JSONDecode, HttpService, content)
 			if success and type(data) == "table" then
 				uiLE._cachedChangelogData = data
-				for i = #data, 1, -1 do
-					globalEnv.ChangelogHelper.add(data[i])
-				end
+				ch.setEntries(data)
 				return true
 			end
 		end
 		return false
 	end
+
+	local LOADING_SUBTITLES = {
+		"multiply by delta",
+		"working for the cia",
+		"shoutout serene fr",
+		"avis was here",
+		"seizure causing soap?",
+		"skids skid from skids",
+	}
+	local THEMES_V1      = { "Default", "AmberGlow", "Amethyst", "Bloom", "DarkBlue", "Green", "Light", "Ocean", "Serenity" }
+	local THEMES_V2      = { "default", "cobalt", "ember", "amethyst", "frost", "rose" }
+	local TRACER_ORIGINS = { "Bottom", "Center", "Mouse", "Top" }
+	local DEATH_METHODS  = {
+		{ label = "Health",        value = "Health" },
+		{ label = "Humanoid.Died", value = "Died"   },
+	}
+	local TEAM_MODES = {
+		{ label = "None",           value = "none"      },
+		{ label = "Different Team", value = "different" },
+		{ label = "Same Team",      value = "same"      },
+		{ label = "Whitelist",      value = "whitelist" },
+		{ label = "Blacklist",      value = "blacklist" },
+	}
+	local LOD_TIERS = {
+		{ label = "Near Range Features",   key = "ESP_NEAR_FLAGS"   },
+		{ label = "Medium Range Features", key = "ESP_MEDIUM_FLAGS" },
+		{ label = "Far Range Features",    key = "ESP_FAR_FLAGS"    },
+	}
+	local LOD_FEATURES = {
+		{ name = "2D Box",     field = "Box"      },
+		{ name = "3D Box",     field = "Box3D"    },
+		{ name = "Tracer",     field = "Tracer"   },
+		{ name = "Skeleton",   field = "Skeleton" },
+		{ name = "Health Bar", field = "Health"   },
+		{ name = "Label",      field = "Label"    },
+	}
 
 	local uiBuilding = false
 
@@ -931,11 +1005,12 @@ local okBoot, bootErr = pcall(function()
 			globalEnv.RAYFIELD_SECURE   = true
 			globalEnv.RAYFIELD_ASSET_ID = 84895246331982
 
-			local libURL    = version == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
-			local cachedSrc = prefetchedLibSources[version]
-			if cachedSrc then
-				prefetchedLibSources[version] = nil
-				uiLE.uilibray = compileAndRun(cachedSrc)
+			local libURL   = version == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
+			local cachedFn = prefetchedLibFns[version]
+			if cachedFn then
+				prefetchedLibFns[version] = nil
+				local okRun, res = pcall(cachedFn)
+				uiLE.uilibray = okRun and res or nil
 			else
 				uiLE.uilibray = nil
 			end
@@ -945,15 +1020,6 @@ local okBoot, bootErr = pcall(function()
 			if not uiLE.uilibray then return end
 
 			local Rayfield = uiLE.uilibray
-
-			local LOADING_SUBTITLES = {
-				"multiply by delta",
-				"working for the cia",
-				"shoutout serene fr",
-				"avis was here",
-				"seizure causing soap?",
-				"skids skid from skids",
-			}
 
 			local Window
 			if version == 1 then
@@ -1095,6 +1161,9 @@ local okBoot, bootErr = pcall(function()
 			end
 
 			local function createDropdown(tab, name, flag, options, defaultOption, multi, callback, placeholder)
+				local wrappedCb = multi
+					and function(sel) callback(normalizeMultiSelection(sel, placeholder)) end
+					or  function(sel) callback(normalizeSingleSelection(sel)) end
 				if version == 1 then
 					local currentOption = defaultOption and (multi and defaultOption or { defaultOption }) or {}
 					return tab:CreateDropdown({
@@ -1103,13 +1172,7 @@ local okBoot, bootErr = pcall(function()
 						Options         = options,
 						CurrentOption   = currentOption,
 						MultipleOptions = multi or false,
-						Callback        = function(opts)
-							if multi then
-								callback(normalizeMultiSelection(opts, placeholder))
-							else
-								callback(normalizeSingleSelection(opts))
-							end
-						end,
+						Callback        = wrappedCb,
 					})
 				else
 					return tab:CreateDropdown({
@@ -1118,13 +1181,7 @@ local okBoot, bootErr = pcall(function()
 						options     = options,
 						value       = defaultOption,
 						multiSelect = multi or false,
-						callback    = function(selection)
-							if multi then
-								callback(normalizeMultiSelection(selection, placeholder))
-							else
-								callback(normalizeSingleSelection(selection))
-							end
-						end,
+						callback    = wrappedCb,
 					})
 				end
 			end
@@ -1142,6 +1199,30 @@ local okBoot, bootErr = pcall(function()
 					tab:CreateParagraph({ Title = title, Content = content })
 				elseif type(tab.CreateParagraph) == "function" then
 					pcall(tab.CreateParagraph, tab, { name = title, content = content })
+				end
+			end
+
+			local function createInput(tab, name, flag, placeholder, currentValue, callback)
+				if type(tab.CreateInput) ~= "function" then return nil end
+				if version == 1 then
+					local ok, w = pcall(tab.CreateInput, tab, {
+						Name                    = name,
+						Flag                    = flag,
+						CurrentValue            = currentValue or "",
+						PlaceholderText         = placeholder or "",
+						RemoveTextAfterFocusLost = false,
+						Callback                = callback,
+					})
+					return ok and w or nil
+				else
+					local ok, w = pcall(tab.CreateInput, tab, {
+						name        = name,
+						flag        = flag,
+						value       = currentValue or "",
+						placeholder = placeholder or "",
+						callback    = callback,
+					})
+					return ok and w or nil
 				end
 			end
 
@@ -1184,14 +1265,8 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.General, "Interface")
 
-			local themes, defaultTheme
-			if version == 1 then
-				themes       = { "Default", "AmberGlow", "Amethyst", "Bloom", "DarkBlue", "Green", "Light", "Ocean", "Serenity" }
-				defaultTheme = "Default"
-			else
-				themes       = { "default", "cobalt", "ember", "amethyst", "frost", "rose" }
-				defaultTheme = "default"
-			end
+			local themes       = version == 1 and THEMES_V1 or THEMES_V2
+			local defaultTheme = version == 1 and "Default" or "default"
 
 			createDropdown(Tabs.General, "Current Theme", "CurrentTheme", themes, defaultTheme, false, function(selected)
 				if type(selected) == "string" and selected ~= "" then
@@ -1218,13 +1293,22 @@ local okBoot, bootErr = pcall(function()
 			createToggle(Tabs.Targeting, "ForceField Check", "FORCEFIELD_CHECK", false)
 			createToggle(Tabs.Targeting, "Ignore Dead Targets", "ALT_RESET_LIMB_ON_DEATH", true)
 
-			local TEAM_MODES = {
-				{ label = "None",           value = "none"      },
-				{ label = "Different Team", value = "different" },
-				{ label = "Same Team",      value = "same"      },
-				{ label = "Whitelist",      value = "whitelist" },
-				{ label = "Blacklist",      value = "blacklist" },
-			}
+			local deathMethodOptions  = {}
+			local deathOptionToMethod = {}
+			local savedDeathMethod    = ctrl:Get("DEATH_DETECT_METHOD") or "Health"
+			local defaultDeathLabel   = "Health"
+			for i = 1, #DEATH_METHODS do
+				local pair = DEATH_METHODS[i]
+				deathMethodOptions[i]           = pair.label
+				deathOptionToMethod[pair.label] = pair.value
+				if pair.value == savedDeathMethod then
+					defaultDeathLabel = pair.label
+				end
+			end
+			createDropdown(Tabs.Targeting, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
+				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
+			end)
+
 			local teamModeOptions  = {}
 			local teamOptionToMode = {}
 			local savedTeamMode    = ctrl:Get("TEAM_MODE") or "none"
@@ -1318,6 +1402,67 @@ local okBoot, bootErr = pcall(function()
 					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames, "PLAYER_BLACKLIST"))
 				end, NO_PLAYERS_PLACEHOLDER)
 
+			createSection(Tabs.Targeting, "Pattern Filters")
+			createInput(Tabs.Targeting, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
+				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				ctrl:Set("NAME_PATTERN", trimmed ~= "" and trimmed or nil)
+			end)
+			createInput(Tabs.Targeting, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
+				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				ctrl:Set("DISPLAY_NAME_PATTERN", trimmed ~= "" and trimmed or nil)
+			end)
+
+			createSection(Tabs.Targeting, "NPC Directories")
+			local NO_DIRS_PLACEHOLDER = "(workspace fallback)"
+			local selectedNpcDirs     = {}
+
+			local function getStringDirectories()
+				local raw = type(ctrl.GetDirectories) == "function" and ctrl:GetDirectories() or {}
+				local out = {}
+				for i = 1, #raw do
+					if type(raw[i]) == "string" and raw[i] ~= "" then
+						out[#out + 1] = raw[i]
+					end
+				end
+				return out
+			end
+
+			local initialNpcDirs = getStringDirectories()
+			local npcDirOptions  = #initialNpcDirs > 0 and initialNpcDirs or { NO_DIRS_PLACEHOLDER }
+			uiLE.npcDirsDropdown = createDropdown(Tabs.Targeting, "NPC Directories", "NPC_DIRECTORIES_DROPDOWN",
+				npcDirOptions, {}, true, function(selected)
+					selectedNpcDirs = type(selected) == "table" and selected or {}
+				end, NO_DIRS_PLACEHOLDER)
+
+			createInput(Tabs.Targeting, "Add NPC Directory", "ADD_NPC_DIRECTORY", "e.g. Workspace.NPCs", "", function(text)
+				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				if trimmed == "" then return end
+				local norm = type(ctrl.NormalizeDirectoryPath) == "function" and ctrl:NormalizeDirectoryPath(trimmed) or trimmed
+				if norm ~= "" and type(ctrl.AddDirectory) == "function" then
+					ctrl:AddDirectory(norm)
+					safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+				end
+			end)
+
+			createButton(Tabs.Targeting, "Remove Selected Directories", function()
+				if type(ctrl.RemoveDirectory) ~= "function" or #selectedNpcDirs == 0 then return end
+				for i = 1, #selectedNpcDirs do
+					ctrl:RemoveDirectory(selectedNpcDirs[i])
+				end
+				table.clear(selectedNpcDirs)
+				safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+			end)
+
+			createButton(Tabs.Targeting, "Clear Custom Directories", function()
+				if type(ctrl.RemoveDirectory) ~= "function" then return end
+				local dirs = getStringDirectories()
+				for i = 1, #dirs do
+					ctrl:RemoveDirectory(dirs[i])
+				end
+				table.clear(selectedNpcDirs)
+				safeRefreshDropdown(uiLE.npcDirsDropdown, getStringDirectories(), NO_DIRS_PLACEHOLDER)
+			end)
+
 			createSection(Tabs.Appearance, "Limb Properties")
 			createToggle(Tabs.Appearance, "Limb Collisions", "LIMB_CAN_COLLIDE", false)
 			createToggle(Tabs.Appearance, "Limb CanTouch", "LIMB_CAN_TOUCH", false)
@@ -1392,10 +1537,9 @@ local okBoot, bootErr = pcall(function()
 				createToggle(Tabs.ESP, "Distance Tag", "ESP_DISTANCE", false)
 				createToggle(Tabs.ESP, "Off-Screen Arrow", "ESP_OFFSCREEN_POINT", true)
 
-				local tracerOrigins = { "Bottom", "Center", "Mouse", "Top" }
 				local savedOrigin   = ctrl:Get("ESP_TRACER_ORIGIN")
-				local defaultOrigin = (type(savedOrigin) == "string" and table.find(tracerOrigins, savedOrigin)) and savedOrigin or "Bottom"
-				createDropdown(Tabs.ESP, "Tracer Origin", "ESP_TRACER_ORIGIN", tracerOrigins, defaultOrigin, false, function(selected)
+				local defaultOrigin = (type(savedOrigin) == "string" and table.find(TRACER_ORIGINS, savedOrigin)) and savedOrigin or "Bottom"
+				createDropdown(Tabs.ESP, "Tracer Origin", "ESP_TRACER_ORIGIN", TRACER_ORIGINS, defaultOrigin, false, function(selected)
 					if type(selected) == "string" and selected ~= "" then
 						ctrl:Set("ESP_TRACER_ORIGIN", selected)
 					end
@@ -1422,31 +1566,20 @@ local okBoot, bootErr = pcall(function()
 				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250)
 				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500)
 
-				local LOD_TIERS = {
-					{ label = "Near Range Features",   key = "ESP_NEAR_FLAGS"   },
-					{ label = "Medium Range Features", key = "ESP_MEDIUM_FLAGS" },
-					{ label = "Far Range Features",    key = "ESP_FAR_FLAGS"    },
-				}
-				local LOD_FEATURES = {
-					{ name = "2D Box",     field = "Box"      },
-					{ name = "3D Box",     field = "Box3D"    },
-					{ name = "Tracer",     field = "Tracer"   },
-					{ name = "Skeleton",   field = "Skeleton" },
-					{ name = "Health Bar", field = "Health"   },
-					{ name = "Label",      field = "Label"    },
-				}
-
 				for i = 1, #LOD_TIERS do
-					local tier = LOD_TIERS[i]
+					local tier      = LOD_TIERS[i]
+					local key       = tier.key
+					local tierFlags = ctrl:Get(key)
+					local hasTable  = type(tierFlags) == "table"
 					createSection(Tabs.ESP, tier.label)
 					for j = 1, #LOD_FEATURES do
-						local feature    = LOD_FEATURES[j]
-						local key, field = tier.key, feature.field
+						local feature = LOD_FEATURES[j]
+						local field   = feature.field
 						createToggle(
 							Tabs.ESP,
 							feature.name,
 							key .. "_" .. field,
-							getLodFlag(key, field) == true,
+							hasTable and tierFlags[field] == true,
 							function(v)
 								setLodFlag(key, field, v)
 							end
@@ -1463,9 +1596,10 @@ local okBoot, bootErr = pcall(function()
 				Rayfield:LoadConfiguration()
 			else
 				Window:Load()
-				globalEnv.ChangelogHelper.reset()
+				local ch = ensureChangelogHelper()
+				ch.reset()
 				loadRemoteChangelogs()
-				globalEnv.ChangelogHelper.register(Window, { showPopupOnUpdate = true })
+				ch.register(Window, { showPopupOnUpdate = true })
 			end
 		end)
 
