@@ -669,27 +669,28 @@ function TargetEntry:RefreshGuard(notifyOnDiff)
 	end
 
 	if settings.STOP_TRACKING_ON_DEATH then
-		local cached   = self._humanoid
-		local humanoid = (cached and cached.Parent == model) and cached or model:FindFirstChildOfClass("Humanoid")
-		self._humanoid = humanoid
-
-		local method = settings.DEATH_DETECT_METHOD
-		if humanoid and method ~= "Custom" then
-			self:_connectDeathSignal(humanoid)
-		elseif type(settings.CUSTOM_HEALTH_CHECK) == "function" then
+		if type(settings.CUSTOM_HEALTH_CHECK) == "function" then
 			self._customPolled = true
 			self._manager:_registerCustomHealthGuard(self)
 			self:_evaluateCustomHealth(true)
-		elseif settings.NPC_REQUIRE_HUMANOID ~= false or self.player ~= nil then
-			self._humWaitConn = model.ChildAdded:Connect(function(child)
-				if not self._destroyed and child:IsA("Humanoid") then
-					self._humWaitConn = disconnectConn(self._humWaitConn)
-					self:_connectDeathSignal(child)
-					if self._died ~= wasDead then
-						self:_updateTrackedState(self._died, not self._died)
+		else
+			local cached   = self._humanoid
+			local humanoid = (cached and cached.Parent == model) and cached or model:FindFirstChildOfClass("Humanoid")
+			self._humanoid = humanoid
+
+			if humanoid then
+				self:_connectDeathSignal(humanoid)
+			elseif settings.NPC_REQUIRE_HUMANOID ~= false or self.player ~= nil then
+				self._humWaitConn = model.ChildAdded:Connect(function(child)
+					if not self._destroyed and child:IsA("Humanoid") then
+						self._humWaitConn = disconnectConn(self._humWaitConn)
+						self:_connectDeathSignal(child)
+						if self._died ~= wasDead then
+							self:_updateTrackedState(self._died, not self._died)
+						end
 					end
-				end
-			end)
+				end)
+			end
 		end
 	end
 
@@ -1283,6 +1284,7 @@ function Manager.new(userSettings)
 		_destroyed        = false,
 		_generation       = 0,
 		_playerGeneration = 0,
+		_runGeneration    = 0,
 
 		_dirIdCounter      = 0,
 		_dirUidMap         = {},
@@ -1544,12 +1546,11 @@ function Manager:_registerCustomHealthGuard(guard)
 	self._customHealthGuards[guard] = true
 	if self._customHealthPoller or not self._running or self._destroyed then return end
 	self._customHealthPoller = true
-	local gen = self._generation
-	local pgen = self._playerGeneration
+	local rgen = self._runGeneration
 	task.spawn(function()
-		while self._running and not self._destroyed and self._generation == gen and self._playerGeneration == pgen do
+		while self._running and not self._destroyed and self._runGeneration == rgen do
 			task.wait(0.25)
-			if not self._running or self._destroyed or self._generation ~= gen or self._playerGeneration ~= pgen then
+			if not self._running or self._destroyed or self._runGeneration ~= rgen then
 				break
 			end
 			if next(self._customHealthGuards) == nil or not self._settings.STOP_TRACKING_ON_DEATH or type(self._settings.CUSTOM_HEALTH_CHECK) ~= "function" then
@@ -1563,12 +1564,14 @@ function Manager:_registerCustomHealthGuard(guard)
 			for i = 1, n do
 				local g = scratchHealthGuards[i]
 				scratchHealthGuards[i] = nil
-				if self._running and not self._destroyed and self._customHealthGuards[g] and not g._destroyed then
+				if self._running and not self._destroyed and self._runGeneration == rgen and self._customHealthGuards[g] and not g._destroyed then
 					g:PollCustomHealth()
 				end
 			end
 		end
-		self._customHealthPoller = false
+		if self._runGeneration == rgen then
+			self._customHealthPoller = false
+		end
 	end)
 end
 
@@ -2420,8 +2423,9 @@ end
 
 function Manager:Start()
 	if self._destroyed or self._running then return end
-	self._running     = true
-	self._connections = ConnectionManager.new()
+	self._running       = true
+	self._runGeneration = self._runGeneration + 1
+	self._connections   = ConnectionManager.new()
 
 	if self._settings.PLAYER_ENABLED then
 		self:_startPlayerTracking()
@@ -2435,6 +2439,7 @@ end
 function Manager:Stop()
 	if self._destroyed or not self._running then return end
 	self._running            = false
+	self._runGeneration      = self._runGeneration + 1
 	self._limbRefreshToken   = nil
 	self._customHealthPoller = false
 
