@@ -34,7 +34,9 @@ local function isLiveInstance(inst)
 	if typeof(inst) ~= "Instance" then return false end
 	local p = inst.Parent
 	if p == nil then return false end
-	if p == Workspace or p == Players or p == game then return true end
+	if p == game then return true end
+	local cn = p.ClassName
+	if cn == "Workspace" or cn == "Players" then return true end
 	return inst:IsDescendantOf(game)
 end
 
