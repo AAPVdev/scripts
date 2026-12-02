@@ -123,6 +123,7 @@ local DEFAULT_OPTIONS = {
 	TextSize             = 16,
 	ShowDistance         = false,
 	UseOffscreenPoint    = true,
+	OffscreenMaxDistance = 500,
 	FilterLocalCharacter = true,
 	AutoUntrackMissing   = true,
 
@@ -746,13 +747,27 @@ function SIXSEVENESP:GetLocalCharacter()
 	return localPlayer and localPlayer.Character or nil
 end
 
+function SIXSEVENESP:_resetHealthCache()
+	local metas = self._metas
+	for i = 1, self._count do
+		local meta = metas[i]
+		if meta then
+			meta._healthPctInt = -1
+		end
+	end
+end
+
 function SIXSEVENESP:SetOptions(options)
 	if self._destroyed or type(options) ~= "table" then return end
 	local wasEnabled = self.Enabled
 	if options.TextResolver ~= nil and options.TextResolver ~= self.Config.TextResolver then
 		self._labelEpoch = self._labelEpoch + 1
 	end
+	local resetHealth = options.HealthResolver ~= nil and options.HealthResolver ~= self.Config.HealthResolver
 	mergeDeep(self.Config, options)
+	if resetHealth then
+		self:_resetHealthCache()
+	end
 	self.Enabled         = self.Config.Enabled ~= false
 	self._forceNextFrame = true
 	if wasEnabled and not self.Enabled then
@@ -764,6 +779,8 @@ function SIXSEVENESP:Set(key, value)
 	if self._destroyed or type(key) ~= "string" then return end
 	if key == "TextResolver" and value ~= self.Config.TextResolver then
 		self._labelEpoch = self._labelEpoch + 1
+	elseif key == "HealthResolver" and value ~= self.Config.HealthResolver then
+		self:_resetHealthCache()
 	end
 	if type(value) == "table" and type(self.Config[key]) == "table" then
 		mergeDeep(self.Config[key], value)
@@ -1555,10 +1572,11 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 end
 
 function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, frame, model)
+	local healthResolver = self.Config.HealthResolver
+	local hasResolver    = type(healthResolver) == "function"
 	local hum            = meta.hum
 	local hasHum         = hum ~= nil and hum.Parent ~= nil
-	local healthResolver = not hasHum and self.Config.HealthResolver or nil
-	if not hasHum and type(healthResolver) ~= "function" then return end
+	if not hasResolver and not hasHum then return end
 
 	local wY = y2 - y1
 	if wY <= 0 then return end
@@ -1567,7 +1585,13 @@ function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, fr
 	local pctInt = meta._healthPctInt
 	if pctInt < 0 or stride <= 1 or ((frame + meta.stagger) % stride == 0) then
 		local curH, maxH
-		if hasHum then
+		if hasResolver then
+			local okR, hVal, mVal = pcall(healthResolver, model, meta)
+			if okR and type(hVal) == "number" and type(mVal) == "number" and mVal > 0 then
+				curH, maxH = hVal, mVal
+			end
+		end
+		if not curH and hasHum then
 			curH = hum.Health
 			maxH = meta._maxHealth
 			if (frame - meta._maxHealthFrame) >= 30 or curH > maxH or maxH <= 0 then
@@ -1575,13 +1599,6 @@ function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, fr
 				meta._maxHealth      = maxH
 				meta._maxHealthFrame = frame
 			end
-		else
-			local okR, hVal, mVal = pcall(healthResolver, model, meta)
-			if not okR then
-				meta._healthPctInt = -1
-				return
-			end
-			curH, maxH = hVal, mVal
 		end
 		if type(curH) ~= "number" or type(maxH) ~= "number" or maxH <= 0 then
 			meta._healthPctInt = -1
@@ -1779,8 +1796,12 @@ function SIXSEVENESP:RenderStep(dt)
 	local cfgTextSize  = cfg.TextSize
 	local tracerOx, tracerOy, tracerOVec = self:_resolveTracerOriginFrame(cfg.TracerOrigin)
 
-	local maxDistSq    = lod.MaxDistance    * lod.MaxDistance
-	local nearDistSq   = lod.NearDistance   * lod.NearDistance
+	local maxDistSq          = lod.MaxDistance    * lod.MaxDistance
+	local offscreenMaxDist   = cfg.OffscreenMaxDistance
+	local offscreenMaxDistSq = (type(offscreenMaxDist) == "number" and offscreenMaxDist > 0)
+		and (offscreenMaxDist * offscreenMaxDist)
+		or maxDistSq
+	local nearDistSq         = lod.NearDistance   * lod.NearDistance
 	local mediumDistSq = lod.MediumDistance * lod.MediumDistance
 	local flagsTable   = cfg.Flags
 	local flagsNear    = flagsTable.Near
@@ -1867,7 +1888,8 @@ function SIXSEVENESP:RenderStep(dt)
 								obstructed = self:IsObstructedThrottled(px, py, pz, model, localChar, meta, frame)
 							end
 
-							if not obstructed and (potentiallyOnScreen or useOffscreen or (flags.Tracer and offTracer)) then
+							local allowOffscreen = useOffscreen and distSq <= offscreenMaxDistSq
+							if not obstructed and (potentiallyOnScreen or allowOffscreen or (flags.Tracer and offTracer)) then
 								local hasBox, bx1, by1, bx2, by2
 								if meta.hasResizedLimb then
 									local any3D
@@ -1901,7 +1923,7 @@ function SIXSEVENESP:RenderStep(dt)
 								end
 
 								if not hasBox then
-									if useOffscreen then
+									if allowOffscreen then
 										self:_drawOffscreenArrowFast(px, py, pz, cfgColor)
 									end
 								else
