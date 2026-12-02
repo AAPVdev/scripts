@@ -776,21 +776,6 @@ local okBoot, bootErr = pcall(function()
 		end
 	end
 
-	local function entriesToPlayerNames(entryList)
-		if type(entryList) ~= "table" then return {} end
-		local names = {}
-		for i = 1, #entryList do
-			local item = entryList[i]
-			if type(item) == "number" then
-				local name = userIdToName[item]
-				if name then names[#names + 1] = name end
-			elseif type(item) == "string" and item ~= NO_PLAYERS_PLACEHOLDER then
-				names[#names + 1] = item
-			end
-		end
-		return names
-	end
-
 	local BULLET = "\226\128\162 "
 
 	local function ensureChangelogHelper()
@@ -1507,13 +1492,28 @@ local okBoot, bootErr = pcall(function()
 				end, NO_TEAMS_PLACEHOLDER)
 
 			createSection(Tabs.Targeting, "Player Lists")
-			local savedPlayerWhitelistNames = entriesToPlayerNames(ctrl:Get("PLAYER_WHITELIST") or {})
-			local savedPlayerBlacklistNames = entriesToPlayerNames(ctrl:Get("PLAYER_BLACKLIST") or {})
-			local playerOptions             = mergeSavedStringsIntoOptions(
-				scannedPlayers, savedPlayerWhitelistNames, savedPlayerBlacklistNames, NO_PLAYERS_PLACEHOLDER
-			)
+			scanPlayers()
+			local function filterOnlinePlayerNames(entryList)
+				if type(entryList) ~= "table" then return {} end
+				local names = {}
+				local seen  = {}
+				for i = 1, #entryList do
+					local item = entryList[i]
+					local name = type(item) == "number" and userIdToName[item]
+						or (type(item) == "string" and nameToUserId[item] ~= nil and item or nil)
+					if name and not seen[name] then
+						seen[name] = true
+						names[#names + 1] = name
+					end
+				end
+				return names
+			end
 
-			local function buildUpdatedPlayerEntries(selectedNames, priorKey)
+			local savedPlayerWhitelistNames = filterOnlinePlayerNames(ctrl:Get("PLAYER_WHITELIST"))
+			local savedPlayerBlacklistNames = filterOnlinePlayerNames(ctrl:Get("PLAYER_BLACKLIST"))
+			local playerOptions             = #scannedPlayers > 0 and table.clone(scannedPlayers) or { NO_PLAYERS_PLACEHOLDER }
+
+			local function buildUpdatedPlayerEntries(selectedNames)
 				local entries = {}
 				local seenIds = {}
 				for i = 1, #selectedNames do
@@ -1524,18 +1524,8 @@ local okBoot, bootErr = pcall(function()
 							seenIds[uid] = true
 							entries[#entries + 1] = uid
 						end
-					else
+					elseif type(name) == "string" and name ~= "" and name ~= NO_PLAYERS_PLACEHOLDER then
 						entries[#entries + 1] = name
-					end
-				end
-				local prior = ctrl:Get(priorKey)
-				if type(prior) == "table" then
-					for i = 1, #prior do
-						local item = prior[i]
-						if type(item) == "number" and not userIdToName[item] and not seenIds[item] then
-							seenIds[item] = true
-							entries[#entries + 1] = item
-						end
 					end
 				end
 				return entries
@@ -1543,12 +1533,12 @@ local okBoot, bootErr = pcall(function()
 
 			uiLE.whitelistPlayersDropdown = createDropdown(Tabs.Targeting, "Whitelist Players", "PLAYER_WHITELIST_DROPDOWN",
 				playerOptions, savedPlayerWhitelistNames, true, function(selectedNames)
-					ctrl:Set("PLAYER_WHITELIST", buildUpdatedPlayerEntries(selectedNames, "PLAYER_WHITELIST"))
+					ctrl:Set("PLAYER_WHITELIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
 
 			uiLE.blacklistPlayersDropdown = createDropdown(Tabs.Targeting, "Blacklist Players", "PLAYER_BLACKLIST_DROPDOWN",
 				playerOptions, savedPlayerBlacklistNames, true, function(selectedNames)
-					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames, "PLAYER_BLACKLIST"))
+					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
 
 			createSection(Tabs.Targeting, "Pattern Filters")
@@ -1730,6 +1720,7 @@ local okBoot, bootErr = pcall(function()
 				createSlider(Tabs.ESP, "Near Distance", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set")
 				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250, "Max studs for the Medium LOD feature set")
 				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500, "Hard cutoff beyond which ESP stops rendering")
+				createSlider(Tabs.ESP, "Off-Screen Distance", "ESP_OFFSCREEN_MAX_DISTANCE", { 50, 2000 }, 25, "st", 500, "Max studs to draw off-screen arrows (capped by Max Distance)")
 				createDivider(Tabs.ESP, "LOD Tiers")
 
 				for i = 1, #LOD_TIERS do
