@@ -56,8 +56,7 @@ local okBoot, bootErr = pcall(function()
 	-- Constants / Config
 	local CONFIG_FILE = "AXIOS_Config.json"
 	local LIMB_EXTENDER_URLS = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua",
-		"https://api.rubis.app/v2/scrap/DkwppyJ0KaQvou0r/raw",
+		"https://luarun.com/s/01a23a76-6d63-7690-a12f-d32af54679ce"
 	}
 	local CHANGELOG_URLS = {
 		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/changelogs.json",
