@@ -1,8 +1,13 @@
 local cloneref = type(cloneref) == "function" and cloneref or function(obj) return obj end
 
+-- Services
 local CoreGui   = cloneref(game:GetService("CoreGui"))
 local Workspace = cloneref(game:GetService("Workspace"))
 
+-- Modules
+local Chams = {}
+
+-- Constants / Config
 local MAX_ACTIVE_HIGHLIGHTS = 31
 local MAX_POOL_SIZE         = 32
 local BUDGET_POLL_INTERVAL  = 0.15
@@ -20,8 +25,51 @@ local ROOT_NAMES = {
 	"Head",
 }
 
-local cachedContainer  = nil
-local cachedFromGethui = false
+local DEFAULT_KEYS = { "FillColor", "OutlineColor", "FillTransparency", "OutlineTransparency" }
+
+local KNOWN_HIGHLIGHT_PROPS = {
+	FillColor           = true,
+	OutlineColor        = true,
+	FillTransparency    = true,
+	OutlineTransparency = true,
+	DepthMode           = true,
+	Enabled             = true,
+	Adornee             = true,
+}
+
+Chams.VERSION               = "2.5.0"
+Chams.MAX_ACTIVE_HIGHLIGHTS = MAX_ACTIVE_HIGHLIGHTS
+Chams.Defaults              = {
+	FillColor           = Color3.fromRGB(255, 255, 0),
+	OutlineColor        = Color3.new(1, 1, 1),
+	FillTransparency    = 0.5,
+	OutlineTransparency = 0.5,
+}
+
+-- State
+local cachedContainer      = nil
+local cachedFromGethui     = false
+local activeHighlights     = {}
+local entryList            = {}
+local entryCount           = 0
+local inBudgetList         = {}
+local inBudgetCount        = 0
+local highlightPool        = {}
+local highlightShadow      = setmetatable({}, { __mode = "ks" })
+local orderCounter         = 0
+local totalWantedCount     = 0
+local activeHighlightCount = 0
+local budgetTickerToken    = nil
+local lastBudgetStepClock  = -1
+local originProvider       = nil
+
+local scratchTopDatas      = {}
+local scratchTopDists      = {}
+local scratchTopTiers      = {}
+local scratchRelease       = {}
+local scratchRemoveTargets = {}
+
+-- Helper Functions
 local function getHighlightContainer()
 	if cachedContainer then
 		if cachedFromGethui or cachedContainer.Parent ~= nil then
@@ -42,49 +90,6 @@ local function getHighlightContainer()
 	return CoreGui
 end
 
-local Chams                   = {}
-Chams.VERSION                 = "2.5.0"
-Chams.MAX_ACTIVE_HIGHLIGHTS   = MAX_ACTIVE_HIGHLIGHTS
-
-local activeHighlights     = {}
-local entryList            = {}
-local entryCount           = 0
-local inBudgetList         = {}
-local inBudgetCount        = 0
-local highlightPool        = {}
-local highlightShadow      = setmetatable({}, { __mode = "k" })
-local orderCounter         = 0
-local totalWantedCount     = 0
-local activeHighlightCount = 0
-local budgetTickerToken    = nil
-local lastBudgetStepClock  = -1
-local originProvider       = nil
-
-local scratchTopDatas      = {}
-local scratchTopDists      = {}
-local scratchTopTiers      = {}
-local scratchRelease       = {}
-local scratchRemoveTargets = {}
-
-local DEFAULT_KEYS = { "FillColor", "OutlineColor", "FillTransparency", "OutlineTransparency" }
-
-Chams.defaults = {
-	FillColor           = Color3.fromRGB(255, 255, 0),
-	OutlineColor        = Color3.new(1, 1, 1),
-	FillTransparency    = 0.5,
-	OutlineTransparency = 0.5,
-}
-
-local KNOWN_HIGHLIGHT_PROPS = {
-	FillColor           = true,
-	OutlineColor        = true,
-	FillTransparency    = true,
-	OutlineTransparency = true,
-	DepthMode           = true,
-	Enabled             = true,
-	Adornee             = true,
-}
-
 local function rawSetHighlightProp(highlight, prop, value)
 	if highlight[prop] ~= value then
 		highlight[prop] = value
@@ -97,11 +102,9 @@ local function setHighlightPropCached(highlight, shadow, prop, value)
 		highlight[prop] = value
 		shadow[prop]    = value
 	else
-		local ok, err = pcall(rawSetHighlightProp, highlight, prop, value)
+		local ok = pcall(rawSetHighlightProp, highlight, prop, value)
 		if ok then
 			shadow[prop] = value
-		else
-			warn(("[Chams] failed to set property '%s': %s"):format(tostring(prop), tostring(err)))
 		end
 	end
 end
@@ -113,7 +116,7 @@ local function applyMergedProperties(highlight, properties)
 		highlightShadow[highlight] = shadow
 	end
 
-	local defs = Chams.defaults
+	local defs = Chams.Defaults
 	for i = 1, 4 do
 		local prop = DEFAULT_KEYS[i]
 		local val  = (properties and properties[prop] ~= nil) and properties[prop] or defs[prop]
@@ -131,7 +134,6 @@ end
 
 local function applyPartialProperties(highlight, properties)
 	if type(properties) ~= "table" then
-		warn("[Chams] properties must be a table, got " .. typeof(properties))
 		return
 	end
 	local shadow = highlightShadow[highlight]
@@ -149,15 +151,24 @@ local function nextOrder()
 	return orderCounter
 end
 
+local function setHighlightParent(hl, parent)
+	hl.Parent = parent
+end
+
 local function acquireHighlight(character, properties)
+	local container = getHighlightContainer()
 	local highlight = nil
 	while #highlightPool > 0 do
 		local idx = #highlightPool
 		local candidate = highlightPool[idx]
 		highlightPool[idx] = nil
-		if candidate and candidate.Parent ~= nil then
-			highlight = candidate
-			break
+		if candidate then
+			local okParent = pcall(setHighlightParent, candidate, container)
+			if okParent and candidate.Parent ~= nil then
+				highlight = candidate
+				break
+			end
+			highlightShadow[candidate] = nil
 		end
 	end
 
@@ -165,7 +176,7 @@ local function acquireHighlight(character, properties)
 	if not highlight then
 		highlight         = Instance.new("Highlight")
 		highlight.Enabled = false
-		highlight.Parent  = getHighlightContainer()
+		highlight.Parent  = container
 		shadow            = { Enabled = false, Adornee = nil }
 		highlightShadow[highlight] = shadow
 	else
@@ -199,6 +210,7 @@ local function releaseHighlight(highlight)
 			highlight.Enabled = false
 			highlight.Adornee = nil
 		end
+		highlight.Parent = nil
 		highlightPool[#highlightPool + 1] = highlight
 	else
 		highlightShadow[highlight] = nil
@@ -220,13 +232,11 @@ local function getBestSource(sources)
 	local best    = nil
 	local bestKey = nil
 	for key, source in sources do
-		if not source.suppressed then
-			if not best
-				or source.priority > best.priority
-				or (source.priority == best.priority and source.order > best.order) then
-				best    = source
-				bestKey = key
-			end
+		if not best
+			or source.priority > best.priority
+			or (source.priority == best.priority and source.order > best.order) then
+			best    = source
+			bestKey = key
 		end
 	end
 	return best, bestKey
@@ -305,8 +315,8 @@ local function syncCharacterHighlightInstance(character, data)
 	if not best or not data.inBudget or character.Parent == nil then
 		if data.highlight then
 			releaseHighlight(data.highlight)
-			data.highlight      = nil
-			data.appliedSource  = nil
+			data.highlight     = nil
+			data.appliedSource = nil
 		end
 		return
 	end
@@ -356,7 +366,7 @@ local function ensureBudgetTicker()
 			if budgetTickerToken ~= token or totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
 				break
 			end
-			Chams.stepBudget(nil, false)
+			Chams.StepBudget(nil, false)
 		end
 		if budgetTickerToken == token then
 			budgetTickerToken = nil
@@ -375,11 +385,134 @@ local function promoteAllWithinCap()
 	end
 end
 
-function Chams.setOriginProvider(fn)
+local function recomputeVisibility(character)
+	local data = activeHighlights[character]
+	if not data then return end
+
+	local best, bestKey
+	if data.sourceCount == 1 then
+		local s = data.singleSource
+		if s then
+			best    = s
+			bestKey = data.singleKey
+		end
+	else
+		best, bestKey = getBestSource(data.sources)
+	end
+
+	local wasWanted   = data.wanted
+	local wasInBudget = data.inBudget
+	local nowWanted   = best ~= nil
+
+	data.bestSource = best
+	data.bestKey    = bestKey
+	data.wanted     = nowWanted
+
+	if not wasWanted and nowWanted then
+		totalWantedCount = totalWantedCount + 1
+		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS and activeHighlightCount < MAX_ACTIVE_HIGHLIGHTS then
+			setInBudget(data, true)
+		else
+			setInBudget(data, false)
+			ensureBudgetTicker()
+		end
+	elseif wasWanted and not nowWanted then
+		if totalWantedCount > 0 then
+			totalWantedCount = totalWantedCount - 1
+		end
+		setInBudget(data, false)
+	end
+
+	syncCharacterHighlightInstance(character, data)
+
+	if wasWanted and not nowWanted then
+		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
+			promoteAllWithinCap()
+		elseif wasInBudget then
+			Chams.StepBudget(nil, false)
+		end
+	elseif not wasWanted and nowWanted and totalWantedCount > MAX_ACTIVE_HIGHLIGHTS then
+		Chams.StepBudget(nil, false)
+	end
+end
+
+local function watchCharacter(character)
+	local conns = {}
+	if character.Destroying then
+		conns[#conns + 1] = character.Destroying:Connect(function()
+			Chams.RemoveAllHighlights(character)
+		end)
+	end
+	conns[#conns + 1] = character.AncestryChanged:Connect(function()
+		if not character.Parent or not character:IsDescendantOf(Workspace) then
+			Chams.RemoveAllHighlights(character)
+		end
+	end)
+	return conns
+end
+
+local function teardownEntry(character, data, deferBudget)
+	local wasInBudget = data.inBudget
+	if data.wanted and totalWantedCount > 0 then
+		totalWantedCount = totalWantedCount - 1
+	end
+	setInBudget(data, false)
+	if data.highlight then
+		releaseHighlight(data.highlight)
+		data.highlight = nil
+	end
+	table.clear(data.sources)
+	data.sourceCount  = 0
+	data.singleSource = nil
+	data.singleKey    = nil
+	disconnectList(data.connections)
+	removeEntryFromList(data)
+	activeHighlights[character] = nil
+
+	if not deferBudget then
+		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
+			promoteAllWithinCap()
+		elseif wasInBudget then
+			Chams.StepBudget(nil, false)
+		end
+	end
+	return wasInBudget
+end
+
+local function removeHighlightInternal(character, sourceKey, deferBudget)
+	local data = activeHighlights[character]
+	if not data then return false, false end
+
+	local source = data.sources[sourceKey]
+	if not source then return false, false end
+
+	data.sources[sourceKey] = nil
+	if data.appliedSource == source then
+		data.appliedSource = nil
+	end
+
+	local sc = data.sourceCount - 1
+	data.sourceCount = sc
+	if sc <= 0 then
+		local wasInBudget = teardownEntry(character, data, deferBudget)
+		return true, wasInBudget
+	end
+
+	if sc == 1 then
+		local k, s = next(data.sources)
+		data.singleKey    = k
+		data.singleSource = s
+	end
+	recomputeVisibility(character)
+	return true, false
+end
+
+-- Core Logic
+function Chams.SetOriginProvider(fn)
 	originProvider = type(fn) == "function" and fn or nil
 end
 
-function Chams.stepBudget(originPos, force)
+function Chams.StepBudget(originPos, force)
 	if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
 		promoteAllWithinCap()
 		return
@@ -404,10 +537,14 @@ function Chams.stepBudget(originPos, force)
 	end
 	if not originPos then return end
 
-	local cx, cy, cz, r00, r01, r02, r10, r11, r12, r20, r21, r22
+	local camPos, camRight, camUp, camLook
 	local halfWX, halfHY, focal, minSX, maxSX, minSY, maxSY
 	if cam then
-		cx, cy, cz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cam.CFrame:GetComponents()
+		local camCF = cam.CFrame
+		camPos   = camCF.Position
+		camRight = camCF.RightVector
+		camUp    = camCF.UpVector
+		camLook  = camCF.LookVector
 		local vp      = cam.ViewportSize
 		local vpX     = vp.X
 		local vpY     = vp.Y
@@ -429,14 +566,13 @@ function Chams.stepBudget(originPos, force)
 		minSY, maxSY = -marginY, vpY + marginY
 	end
 
-	local ox, oy, oz = originPos.X, originPos.Y, originPos.Z
-	local topDatas   = scratchTopDatas
-	local topDists   = scratchTopDists
-	local topTiers   = scratchTopTiers
-	local topCount   = 0
-	local maxIdx     = 1
-	local maxTier    = -1
-	local maxDist    = -1
+	local topDatas = scratchTopDatas
+	local topDists = scratchTopDists
+	local topTiers = scratchTopTiers
+	local topCount = 0
+	local maxIdx   = 1
+	local maxTier  = -1
+	local maxDist  = -1
 
 	for i = 1, entryCount do
 		local data      = entryList[i]
@@ -445,19 +581,15 @@ function Chams.stepBudget(originPos, force)
 			local pos = resolveModelRootPos(character, data)
 			local dSq, tier
 			if pos then
-				local dx = pos.X - ox
-				local dy = pos.Y - oy
-				local dz = pos.Z - oz
-				dSq = dx * dx + dy * dy + dz * dz
+				local d = pos - originPos
+				dSq = vector.dot(d, d)
 				if cam then
-					local cdx   = pos.X - cx
-					local cdy   = pos.Y - cy
-					local cdz   = pos.Z - cz
-					local depth = -(cdx * r02 + cdy * r12 + cdz * r22)
+					local cd    = pos - camPos
+					local depth = vector.dot(cd, camLook)
 					if depth > 0 then
 						local scale = focal / depth
-						local sx    = halfWX + (cdx * r00 + cdy * r10 + cdz * r20) * scale
-						local sy    = halfHY - (cdx * r01 + cdy * r11 + cdz * r21) * scale
+						local sx    = halfWX + vector.dot(cd, camRight) * scale
+						local sy    = halfHY - vector.dot(cd, camUp) * scale
 						tier = (sx >= minSX and sx <= maxSX and sy >= minSY and sy <= maxSY) and 0 or 1
 					else
 						tier = 1
@@ -541,79 +673,11 @@ function Chams.stepBudget(originPos, force)
 	end
 end
 
-local function recomputeVisibility(character)
-	local data = activeHighlights[character]
-	if not data then return end
-
-	local best, bestKey
-	if data.sourceCount == 1 then
-		local s = data.singleSource
-		if s and not s.suppressed then
-			best    = s
-			bestKey = data.singleKey
-		end
-	else
-		best, bestKey = getBestSource(data.sources)
-	end
-
-	local wasWanted   = data.wanted
-	local wasInBudget = data.inBudget
-	local nowWanted   = best ~= nil
-
-	data.bestSource = best
-	data.bestKey    = bestKey
-	data.wanted     = nowWanted
-
-	if not wasWanted and nowWanted then
-		totalWantedCount = totalWantedCount + 1
-		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS and activeHighlightCount < MAX_ACTIVE_HIGHLIGHTS then
-			setInBudget(data, true)
-		else
-			setInBudget(data, false)
-			ensureBudgetTicker()
-		end
-	elseif wasWanted and not nowWanted then
-		if totalWantedCount > 0 then
-			totalWantedCount = totalWantedCount - 1
-		end
-		setInBudget(data, false)
-	end
-
-	syncCharacterHighlightInstance(character, data)
-
-	if wasWanted and not nowWanted then
-		if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
-			promoteAllWithinCap()
-		elseif wasInBudget then
-			Chams.stepBudget(nil, false)
-		end
-	elseif not wasWanted and nowWanted and totalWantedCount > MAX_ACTIVE_HIGHLIGHTS then
-		Chams.stepBudget(nil, false)
-	end
-end
-
-local function watchCharacter(character)
-	local conns = {}
-	if character.Destroying then
-		conns[#conns + 1] = character.Destroying:Connect(function()
-			Chams.removeAllHighlights(character)
-		end)
-	end
-	conns[#conns + 1] = character.AncestryChanged:Connect(function()
-		if not character.Parent or not character:IsDescendantOf(Workspace) then
-			Chams.removeAllHighlights(character)
-		end
-	end)
-	return conns
-end
-
-function Chams.addHighlight(character, sourceKey, properties, priority, skipWatch, rootHint)
+function Chams.AddHighlight(character, sourceKey, properties, priority, skipWatch, rootHint)
 	if typeof(character) ~= "Instance" or not character:IsA("Model") then
-		warn("[Chams] Expected a Model")
 		return nil
 	end
 	if type(sourceKey) ~= "string" then
-		warn("[Chams] addHighlight requires a sourceKey string")
 		return nil
 	end
 	if not character.Parent then
@@ -657,8 +721,7 @@ function Chams.addHighlight(character, sourceKey, properties, priority, skipWatc
 
 	local existing = data.sources[sourceKey]
 	if existing then
-		existing.suppressed = false
-		existing.order      = nextOrder()
+		existing.order = nextOrder()
 		if priority ~= nil then
 			existing.priority = priority
 		end
@@ -673,10 +736,9 @@ function Chams.addHighlight(character, sourceKey, properties, priority, skipWatc
 		end
 	else
 		local newSrc = {
-			props      = type(properties) == "table" and table.clone(properties) or {},
-			priority   = priority or 0,
-			order      = nextOrder(),
-			suppressed = false,
+			props    = type(properties) == "table" and table.clone(properties) or {},
+			priority = priority or 0,
+			order    = nextOrder(),
 		}
 		data.sources[sourceKey] = newSrc
 		local sc = data.sourceCount + 1
@@ -694,69 +756,20 @@ function Chams.addHighlight(character, sourceKey, properties, priority, skipWatc
 	return data.highlight
 end
 
-local function teardownEntry(character, data)
-	local wasInBudget = data.inBudget
-	if data.wanted and totalWantedCount > 0 then
-		totalWantedCount = totalWantedCount - 1
-	end
-	setInBudget(data, false)
-	if data.highlight then
-		releaseHighlight(data.highlight)
-		data.highlight = nil
-	end
-	table.clear(data.sources)
-	data.sourceCount  = 0
-	data.singleSource = nil
-	data.singleKey    = nil
-	disconnectList(data.connections)
-	removeEntryFromList(data)
-	activeHighlights[character] = nil
-
-	if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
-		promoteAllWithinCap()
-	elseif wasInBudget then
-		Chams.stepBudget(nil, false)
-	end
-end
-
-function Chams.removeHighlight(character, sourceKey)
+function Chams.RemoveHighlight(character, sourceKey)
 	if type(sourceKey) ~= "string" then
-		warn("[Chams] removeHighlight requires a sourceKey string - did you mean removeAllHighlights?")
 		return
 	end
-
-	local data = activeHighlights[character]
-	if not data then return end
-
-	local source = data.sources[sourceKey]
-	if not source then return end
-
-	data.sources[sourceKey] = nil
-	if data.appliedSource == source then
-		data.appliedSource = nil
-	end
-
-	local sc = data.sourceCount - 1
-	data.sourceCount = sc
-	if sc <= 0 then
-		teardownEntry(character, data)
-	else
-		if sc == 1 then
-			local k, s = next(data.sources)
-			data.singleKey    = k
-			data.singleSource = s
-		end
-		recomputeVisibility(character)
-	end
+	removeHighlightInternal(character, sourceKey, false)
 end
 
-function Chams.removeAllHighlights(character)
+function Chams.RemoveAllHighlights(character)
 	local data = activeHighlights[character]
 	if not data then return end
-	teardownEntry(character, data)
+	teardownEntry(character, data, false)
 end
 
-function Chams.isHighlighted(character, sourceKey)
+function Chams.IsHighlighted(character, sourceKey)
 	local data = activeHighlights[character]
 	if not data then return false end
 	if sourceKey == nil then
@@ -765,7 +778,7 @@ function Chams.isHighlighted(character, sourceKey)
 	return data.sources[sourceKey] ~= nil
 end
 
-function Chams.updateHighlight(character, sourceKey, properties)
+function Chams.UpdateHighlight(character, sourceKey, properties)
 	local data = activeHighlights[character]
 	if not data then return false end
 	local source = data.sources[sourceKey]
@@ -782,10 +795,11 @@ function Chams.updateHighlight(character, sourceKey, properties)
 	return true
 end
 
-function Chams.updateSource(sourceKey, properties)
+function Chams.UpdateSource(sourceKey, properties)
 	if type(sourceKey) ~= "string" or type(properties) ~= "table" then return 0 end
 	local count = 0
-	for _, data in activeHighlights do
+	for i = 1, entryCount do
+		local data   = entryList[i]
 		local source = data.sources[sourceKey]
 		if source then
 			local dst = source.props
@@ -801,25 +815,38 @@ function Chams.updateSource(sourceKey, properties)
 	return count
 end
 
-function Chams.removeSource(sourceKey)
+function Chams.RemoveSource(sourceKey)
 	if type(sourceKey) ~= "string" then return 0 end
 	local targets = scratchRemoveTargets
 	local count   = 0
-	for character, data in activeHighlights do
+	for i = 1, entryCount do
+		local data = entryList[i]
 		if data.sources[sourceKey] then
 			count = count + 1
-			targets[count] = character
+			targets[count] = data.character
 		end
 	end
+	if count == 0 then return 0 end
+
+	local anyInBudget = false
 	for i = 1, count do
 		local ch = targets[i]
 		targets[i] = nil
-		Chams.removeHighlight(ch, sourceKey)
+		local _, wasInBudget = removeHighlightInternal(ch, sourceKey, true)
+		if wasInBudget then
+			anyInBudget = true
+		end
+	end
+
+	if totalWantedCount <= MAX_ACTIVE_HIGHLIGHTS then
+		promoteAllWithinCap()
+	elseif anyInBudget then
+		Chams.StepBudget(nil, false)
 	end
 	return count
 end
 
-function Chams.clearAllHighlights()
+function Chams.ClearAllHighlights()
 	stopBudgetTicker()
 	for i = 1, entryCount do
 		local data = entryList[i]
@@ -844,7 +871,7 @@ end
 
 function Chams.Destroy()
 	originProvider = nil
-	Chams.clearAllHighlights()
+	Chams.ClearAllHighlights()
 	for i = #highlightPool, 1, -1 do
 		local highlight = highlightPool[i]
 		highlightPool[i] = nil
