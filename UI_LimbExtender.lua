@@ -18,10 +18,10 @@ end
 
 local function destroyActiveUI()
 	clearDropdownRefs()
-	local oldActive = uiLE.ActiveUI
-	local oldLib    = uiLE.uilibray
-	uiLE.ActiveUI = nil
-	uiLE.uilibray = nil
+	local oldActive = uiLE.activeUI
+	local oldLib    = uiLE.uiLibrary
+	uiLE.activeUI  = nil
+	uiLE.uiLibrary = nil
 	if not oldActive then return end
 
 	local w = oldActive.Window
@@ -34,28 +34,45 @@ local function destroyActiveUI()
 end
 
 local okBoot, bootErr = pcall(function()
+	-- Services
 	local Players          = cloneref(game:GetService("Players"))
 	local UserInputService = cloneref(game:GetService("UserInputService"))
 	local HttpService      = cloneref(game:GetService("HttpService"))
 	local TeamsService     = cloneref(game:GetService("Teams"))
 
+	-- State (LocalPlayer)
 	local localPlayer = Players.LocalPlayer
+	local lpWaitConn  = nil
 	if not localPlayer then
-		local conn
-		conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		lpWaitConn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
 			localPlayer = Players.LocalPlayer
-			if localPlayer and conn then
-				conn:Disconnect()
-				conn = nil
+			if localPlayer and lpWaitConn then
+				lpWaitConn:Disconnect()
+				lpWaitConn = nil
 			end
 		end)
 	end
 
+	-- Constants / Config
 	local CONFIG_FILE = "AXIOS_Config.json"
+	local LIMB_EXTENDER_URLS = {
+		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua",
+		"https://api.rubis.app/v2/scrap/DkwppyJ0KaQvou0r/raw",
+	}
+	local CHANGELOG_URLS = {
+		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/changelogs.json",
+		"https://api.rubis.app/v2/scrap/5olUvAKK803Tl2js/raw",
+	}
+	local NO_TEAMS_PLACEHOLDER   = "(no teams found)"
+	local NO_PLAYERS_PLACEHOLDER = "(no players online)"
+	local NO_DIRS_PLACEHOLDER    = "(workspace fallback)"
+	local BULLET                 = "\226\128\162 "
 
 	local function normalizeVersion(s)
 		if not s then return nil end
-		return tostring(s):gsub("^%s+", ""):gsub("%s+$", ""):gsub("^v", "")
+		local str = string.gsub(tostring(s), "^%s+", "")
+		str = string.gsub(str, "%s+$", "")
+		return (string.gsub(str, "^v", ""))
 	end
 
 	local function loadConfig()
@@ -135,12 +152,14 @@ local okBoot, bootErr = pcall(function()
 		return nil
 	end)()
 
+	local function callGameHttpGet(url)
+		return game:HttpGet(url)
+	end
+
 	local function safeHttpGet(url)
 		if type(url) ~= "string" or url == "" then return nil end
 
-		local okNamecall, resNamecall = pcall(function()
-			return game:HttpGet(url)
-		end)
+		local okNamecall, resNamecall = pcall(callGameHttpGet, url)
 		if okNamecall and type(resNamecall) == "string" and resNamecall ~= "" then
 			return resNamecall
 		end
@@ -220,15 +239,6 @@ local okBoot, bootErr = pcall(function()
 	local initialLibURL    = initialVersion == 1 and "https://sirius.menu/rayfield" or "https://sirius.menu/gen2"
 	local prefetchedLibFns = {}
 
-	local limbExtenderURLs = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua",
-		"https://api.rubis.app/v2/scrap/DkwppyJ0KaQvou0r/raw",
-	}
-	local changelogURLs = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/changelogs.json",
-		"https://api.rubis.app/v2/scrap/5olUvAKK803Tl2js/raw",
-	}
-
 	do
 		local caller  = coroutine.running()
 		local pending = 0
@@ -245,9 +255,9 @@ local okBoot, bootErr = pcall(function()
 			end)
 		end
 
-		if not uiLE.le then
+		if not uiLE.limbExtender then
 			spawnFetch(function()
-				uiLE.le = safeLoadString(limbExtenderURLs)
+				uiLE.limbExtender = safeLoadString(LIMB_EXTENDER_URLS)
 			end)
 		end
 
@@ -260,7 +270,7 @@ local okBoot, bootErr = pcall(function()
 
 		if initialVersion == 2 and type(uiLE._cachedChangelogData) ~= "table" then
 			spawnFetch(function()
-				local content = fetchUrlList(changelogURLs)
+				local content = fetchUrlList(CHANGELOG_URLS)
 				if content then
 					local okDec, data = pcall(HttpService.JSONDecode, HttpService, content)
 					if okDec and type(data) == "table" then
@@ -276,7 +286,7 @@ local okBoot, bootErr = pcall(function()
 		end
 	end
 
-	if not uiLE.le then return end
+	if not uiLE.limbExtender then return end
 
 	if type(uiLE._stopSwitchWorker) == "function" then
 		pcall(uiLE._stopSwitchWorker)
@@ -290,9 +300,9 @@ local okBoot, bootErr = pcall(function()
 
 	destroyActiveUI()
 
-	if uiLE.gcontroller then
-		pcall(uiLE.gcontroller.Destroy, uiLE.gcontroller)
-		uiLE.gcontroller = nil
+	if uiLE.controller then
+		pcall(uiLE.controller.Destroy, uiLE.controller)
+		uiLE.controller = nil
 	end
 
 	local isPC = (function()
@@ -306,9 +316,9 @@ local okBoot, bootErr = pcall(function()
 		return not UserInputService.TouchEnabled or UserInputService.KeyboardEnabled
 	end)()
 
-	local ctrl = uiLE.le.new(not isPC and { ESP = false } or nil)
+	local ctrl = uiLE.limbExtender.new(not isPC and { ESP = false } or nil)
 	if not ctrl then return end
-	uiLE.gcontroller = ctrl
+	uiLE.controller = ctrl
 
 	local function isControllerRunning()
 		if type(ctrl.IsRunning) == "function" then
@@ -395,9 +405,6 @@ local okBoot, bootErr = pcall(function()
 		return out
 	end
 
-	local NO_TEAMS_PLACEHOLDER   = "(no teams found)"
-	local NO_PLAYERS_PLACEHOLDER = "(no players online)"
-
 	local scannedLimbs      = {}
 	local scannedLimbSet    = {}
 	local limbPriorityCache = {}
@@ -405,7 +412,7 @@ local okBoot, bootErr = pcall(function()
 	local limbRefreshQueued = false
 	local lastScannedChar   = nil
 
-	local limbPriority = {
+	local LIMB_PRIORITY = {
 		"Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso",
 		"LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
 		"Left Arm", "Right Arm",
@@ -414,14 +421,14 @@ local okBoot, bootErr = pcall(function()
 	}
 
 	local limbPriorityLower = {}
-	for i = 1, #limbPriority do
-		limbPriorityLower[i] = limbPriority[i]:lower()
+	for i = 1, #LIMB_PRIORITY do
+		limbPriorityLower[i] = string.lower(LIMB_PRIORITY[i])
 	end
 
 	local function getLowerCached(str)
 		local l = limbLowerCache[str]
 		if not l then
-			l = str:lower()
+			l = string.lower(str)
 			limbLowerCache[str] = l
 		end
 		return l
@@ -432,7 +439,7 @@ local okBoot, bootErr = pcall(function()
 		if cached then return cached end
 		local lower = getLowerCached(name)
 		for index = 1, #limbPriorityLower do
-			if lower:find(limbPriorityLower[index], 1, true) then
+			if string.find(lower, limbPriorityLower[index], 1, true) then
 				limbPriorityCache[name] = index
 				return index
 			end
@@ -505,35 +512,40 @@ local okBoot, bootErr = pcall(function()
 
 	local scannerConns = (type(ctrl.NewConnectionManager) == "function" and ctrl:NewConnectionManager()) or (function()
 		local map = {}
-		return {
-			Connect = function(_, sig, fn, label)
-				if not sig or not fn then return nil end
-				local c = sig:Connect(fn)
-				if label ~= nil then
-					if map[label] and map[label].Connected then map[label]:Disconnect() end
-					map[label] = c
-				else
-					map[c] = c
+		local fallback = {}
+		function fallback:Track(conn, label)
+			if not conn then return nil end
+			if label ~= nil then
+				if map[label] and map[label] ~= conn and map[label].Connected then
+					map[label]:Disconnect()
 				end
-				return c
-			end,
-			Disconnect = function(_, label)
-				local c = map[label]
-				if c then
-					map[label] = nil
-					if c.Connected then c:Disconnect() end
-				end
-			end,
-			DisconnectAll = function()
-				for _, c in map do
-					if c and c.Connected then c:Disconnect() end
-				end
-				table.clear(map)
-			end,
-			Destroy = function(self)
-				self:DisconnectAll()
-			end,
-		}
+				map[label] = conn
+			else
+				map[conn] = conn
+			end
+			return conn
+		end
+		function fallback:Connect(sig, fn, label)
+			if not sig or not fn then return nil end
+			return self:Track(sig:Connect(fn), label)
+		end
+		function fallback:Disconnect(label)
+			local c = map[label]
+			if c then
+				map[label] = nil
+				if c.Connected then c:Disconnect() end
+			end
+		end
+		function fallback:DisconnectAll()
+			for _, c in map do
+				if c and c.Connected then c:Disconnect() end
+			end
+			table.clear(map)
+		end
+		function fallback:Destroy()
+			self:DisconnectAll()
+		end
+		return fallback
 	end)()
 
 	local function scanCharacter(character)
@@ -589,7 +601,7 @@ local okBoot, bootErr = pcall(function()
 		end, "CharDesc")
 	end
 
-	local function InitializeLimbScanning()
+	local function initializeLimbScanning()
 		scannerConns:Disconnect("CharAdded")
 		scannerConns:Disconnect("CharDesc")
 		lastScannedChar = nil
@@ -600,7 +612,7 @@ local okBoot, bootErr = pcall(function()
 			else
 				local c = ctrl:OnReferenceCharacterChanged(scanCharacter)
 				if c then
-					scannerConns:Connect({ Connect = function(_, fn) return c end }, function() end, "CharAdded")
+					scannerConns:Track(c, "CharAdded")
 				end
 			end
 			local current = ctrl:GetReferenceCharacter()
@@ -658,7 +670,7 @@ local okBoot, bootErr = pcall(function()
 		local children = TeamsService:GetChildren()
 		for i = 1, #children do
 			local team = children[i]
-			if team:IsA("Team") and not scannedTeamSet[team.Name] then
+			if team.ClassName == "Team" and not scannedTeamSet[team.Name] then
 				scannedTeamSet[team.Name] = true
 				scannedTeams[#scannedTeams + 1] = team.Name
 			end
@@ -666,15 +678,15 @@ local okBoot, bootErr = pcall(function()
 		refreshTeamDropdownsNow()
 	end
 
-	local function InitializeTeamScanning()
+	local function initializeTeamScanning()
 		scannerConns:Disconnect("TeamsAdded")
 		scannerConns:Disconnect("TeamsRemoved")
 		scanTeams()
 		scannerConns:Connect(TeamsService.ChildAdded, function(child)
-			if child:IsA("Team") then registerTeam(child.Name) end
+			if child.ClassName == "Team" then registerTeam(child.Name) end
 		end, "TeamsAdded")
 		scannerConns:Connect(TeamsService.ChildRemoved, function(child)
-			if child:IsA("Team") then unregisterTeam(child.Name) end
+			if child.ClassName == "Team" then unregisterTeam(child.Name) end
 		end, "TeamsRemoved")
 	end
 
@@ -697,7 +709,7 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	local function registerPlayer(player)
-		if not player or not player:IsA("Player") then return end
+		if not player or player.ClassName ~= "Player" then return end
 		local name = player.Name
 		if nameToUserId[name] then return end
 		scannedPlayers[#scannedPlayers + 1] = name
@@ -707,7 +719,7 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	local function unregisterPlayer(player)
-		if not player or not player:IsA("Player") then return end
+		if not player or player.ClassName ~= "Player" then return end
 		local name = player.Name
 		if not nameToUserId[name] then return end
 		nameToUserId[name]          = nil
@@ -727,7 +739,7 @@ local okBoot, bootErr = pcall(function()
 		local list = Players:GetPlayers()
 		for i = 1, #list do
 			local player = list[i]
-			if player ~= lp and player:IsA("Player") then
+			if player ~= lp and player.ClassName == "Player" then
 				local name = player.Name
 				if not nameToUserId[name] then
 					scannedPlayers[#scannedPlayers + 1] = name
@@ -739,7 +751,7 @@ local okBoot, bootErr = pcall(function()
 		refreshPlayerDropdownsNow()
 	end
 
-	local function InitializePlayerScanning()
+	local function initializePlayerScanning()
 		scannerConns:Disconnect("PlayerAdded")
 		scannerConns:Disconnect("PlayerRemoving")
 		scanPlayers()
@@ -754,6 +766,10 @@ local okBoot, bootErr = pcall(function()
 	end
 
 	uiLE._cleanupScanners = function()
+		if lpWaitConn and lpWaitConn.Connected then
+			lpWaitConn:Disconnect()
+		end
+		lpWaitConn = nil
 		scannerConns:Destroy()
 		lastScannedChar = nil
 	end
@@ -770,13 +786,11 @@ local okBoot, bootErr = pcall(function()
 		table.clear(limbLowerCache)
 		table.clear(limbPriorityCache)
 		destroyActiveUI()
-		if uiLE.gcontroller then
-			pcall(uiLE.gcontroller.Destroy, uiLE.gcontroller)
-			uiLE.gcontroller = nil
+		if uiLE.controller then
+			pcall(uiLE.controller.Destroy, uiLE.controller)
+			uiLE.controller = nil
 		end
 	end
-
-	local BULLET = "\226\128\162 "
 
 	local function ensureChangelogHelper()
 		if globalEnv.ChangelogHelper then
@@ -884,7 +898,7 @@ local okBoot, bootErr = pcall(function()
 
 		local function parseFullSemver(v)
 			if not v then return nil end
-			local major, minor, patch = normalizeVersion(v):match("^(%d+)%.(%d+)%.?(%d*)$")
+			local major, minor, patch = string.match(normalizeVersion(v), "^(%d+)%.(%d+)%.?(%d*)$")
 			return tonumber(major), tonumber(minor), tonumber(patch) or 0
 		end
 
@@ -899,12 +913,12 @@ local okBoot, bootErr = pcall(function()
 			return false
 		end
 
-		M.add = function(entry)
+		M.Add = function(entry)
 			table.insert(changelogs, 1, entry or {})
 			tabHandle = nil
 		end
 
-		M.setEntries = function(entries)
+		M.SetEntries = function(entries)
 			table.clear(changelogs)
 			if type(entries) == "table" then
 				for i = 1, #entries do
@@ -914,12 +928,12 @@ local okBoot, bootErr = pcall(function()
 			tabHandle = nil
 		end
 
-		M.reset = function()
+		M.Reset = function()
 			table.clear(changelogs)
 			tabHandle = nil
 		end
 
-		M.register = function(window, opts)
+		M.Register = function(window, opts)
 			createChangelogTab(window)
 			opts = opts or {}
 			local latestRaw = changelogs[1] and changelogs[1].version
@@ -974,7 +988,7 @@ local okBoot, bootErr = pcall(function()
 			end
 		end
 
-		M.list = function() return changelogs end
+		M.List = function() return changelogs end
 		globalEnv.ChangelogHelper = M
 		return M
 	end
@@ -983,16 +997,16 @@ local okBoot, bootErr = pcall(function()
 		local ch     = ensureChangelogHelper()
 		local cached = uiLE._cachedChangelogData
 		if type(cached) == "table" then
-			ch.setEntries(cached)
+			ch.SetEntries(cached)
 			return true
 		end
 
-		local content = fetchUrlList(changelogURLs)
+		local content = fetchUrlList(CHANGELOG_URLS)
 		if content then
 			local success, data = pcall(HttpService.JSONDecode, HttpService, content)
 			if success and type(data) == "table" then
 				uiLE._cachedChangelogData = data
-				ch.setEntries(data)
+				ch.SetEntries(data)
 				return true
 			end
 		end
@@ -1036,8 +1050,8 @@ local okBoot, bootErr = pcall(function()
 	}
 
 	local function notifyActiveUI(title, content, duration, useToast)
-		local active = uiLE.ActiveUI
-		local lib    = uiLE.uilibray
+		local active = uiLE.activeUI
+		local lib    = uiLE.uiLibrary
 		if not active then return end
 		if active.version == 1 then
 			if lib and type(lib.Notify) == "function" then
@@ -1066,10 +1080,29 @@ local okBoot, bootErr = pcall(function()
 		end
 	end
 
+	local function buildLabeledDropdownOptions(defs, savedValue, fallbackLabel)
+		local options      = table.create(#defs)
+		local labelToValue = {}
+		local defaultLabel = fallbackLabel
+		for i = 1, #defs do
+			local pair = defs[i]
+			options[i]               = pair.label
+			labelToValue[pair.label] = pair.value
+			if pair.value == savedValue then
+				defaultLabel = pair.label
+			end
+		end
+		return options, labelToValue, defaultLabel
+	end
+
+	local function trimPatternInput(text)
+		return type(text) == "string" and string.match(text, "^%s*(.-)%s*$") or ""
+	end
+
 	local uiBuilding = false
 	local requestUISwitch
 
-	local function BuildUI(version, isSwitch)
+	local function buildUI(version, isSwitch)
 		if uiBuilding then return end
 		uiBuilding = true
 
@@ -1102,7 +1135,7 @@ local okBoot, bootErr = pcall(function()
 			if not (okRun and lib) then
 				error("Failed to initialize Rayfield Gen " .. tostring(version))
 			end
-			uiLE.uilibray = lib
+			uiLE.uiLibrary = lib
 
 			local Rayfield = lib
 
@@ -1134,10 +1167,10 @@ local okBoot, bootErr = pcall(function()
 						customFolder = "LimbExtenderConfigs",
 					},
 				})
-				uiLE.uilibray.Window = Window
+				uiLE.uiLibrary.Window = Window
 			end
 
-			uiLE.ActiveUI = { Window = Window, version = version }
+			uiLE.activeUI = { Window = Window, version = version }
 
 			local function createTab(name)
 				if version == 1 then
@@ -1425,37 +1458,18 @@ local okBoot, bootErr = pcall(function()
 			createToggle(Tabs.Targeting, "Players", "PLAYER_ENABLED", true)
 			createToggle(Tabs.Targeting, "NPCs", "NPC_ENABLED", false)
 			createToggle(Tabs.Targeting, "ForceField Check", "FORCEFIELD_CHECK", false)
-			createToggle(Tabs.Targeting, "Ignore Dead Targets", "ALT_RESET_LIMB_ON_DEATH", true)
+			createToggle(Tabs.Targeting, "Ignore Dead Targets", "STOP_TRACKING_ON_DEATH", true)
 
-			local deathMethodOptions  = {}
-			local deathOptionToMethod = {}
-			local savedDeathMethod    = ctrl:Get("DEATH_DETECT_METHOD") or "Health"
-			local defaultDeathLabel   = "Health"
-			for i = 1, #DEATH_METHODS do
-				local pair = DEATH_METHODS[i]
-				deathMethodOptions[i]           = pair.label
-				deathOptionToMethod[pair.label] = pair.value
-				if pair.value == savedDeathMethod then
-					defaultDeathLabel = pair.label
-				end
-			end
+			local deathMethodOptions, deathOptionToMethod, defaultDeathLabel = buildLabeledDropdownOptions(
+				DEATH_METHODS, ctrl:Get("DEATH_DETECT_METHOD") or "Health", "Health"
+			)
 			createDropdown(Tabs.Targeting, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
 				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
 			end, nil, "Choose whether dead targets are detected via Health == 0 or Humanoid.Died")
 
-			local teamModeOptions  = {}
-			local teamOptionToMode = {}
-			local savedTeamMode    = ctrl:Get("TEAM_MODE") or "none"
-			local defaultTeamLabel = "None"
-			for i = 1, #TEAM_MODES do
-				local pair = TEAM_MODES[i]
-				teamModeOptions[i]           = pair.label
-				teamOptionToMode[pair.label] = pair.value
-				if pair.value == savedTeamMode then
-					defaultTeamLabel = pair.label
-				end
-			end
-
+			local teamModeOptions, teamOptionToMode, defaultTeamLabel = buildLabeledDropdownOptions(
+				TEAM_MODES, ctrl:Get("TEAM_MODE") or "none", "None"
+			)
 			createDropdown(Tabs.Targeting, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
 				ctrl:Set("TEAM_MODE", teamOptionToMode[selected] or "none")
 			end, nil, "Filter targets by team relation, whitelist, or blacklist")
@@ -1492,7 +1506,9 @@ local okBoot, bootErr = pcall(function()
 				end, NO_TEAMS_PLACEHOLDER)
 
 			createSection(Tabs.Targeting, "Player Lists")
-			scanPlayers()
+			if #scannedPlayers == 0 and next(nameToUserId) == nil then
+				scanPlayers()
+			end
 			local function filterOnlinePlayerNames(entryList)
 				if type(entryList) ~= "table" then return {} end
 				local names = {}
@@ -1543,17 +1559,16 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.Targeting, "Pattern Filters")
 			createInput(Tabs.Targeting, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
-				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				local trimmed = trimPatternInput(text)
 				ctrl:Set("NAME_PATTERN", trimmed ~= "" and trimmed or nil)
 			end, "Lua pattern matched against Player.Name; leave empty to match all")
 			createInput(Tabs.Targeting, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
-				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				local trimmed = trimPatternInput(text)
 				ctrl:Set("DISPLAY_NAME_PATTERN", trimmed ~= "" and trimmed or nil)
 			end, "Lua pattern matched against Player.DisplayName; leave empty to match all")
 
 			createSection(Tabs.Targeting, "NPC Directories")
-			local NO_DIRS_PLACEHOLDER = "(workspace fallback)"
-			local selectedNpcDirs     = {}
+			local selectedNpcDirs = {}
 
 			local function getStringDirectories()
 				local raw = type(ctrl.GetDirectories) == "function" and ctrl:GetDirectories() or {}
@@ -1574,7 +1589,7 @@ local okBoot, bootErr = pcall(function()
 				end, NO_DIRS_PLACEHOLDER)
 
 			createInput(Tabs.Targeting, "Add NPC Directory", "ADD_NPC_DIRECTORY", "e.g. Workspace.NPCs", "", function(text)
-				local trimmed = type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+				local trimmed = trimPatternInput(text)
 				if trimmed == "" then return end
 				local norm = type(ctrl.NormalizeDirectoryPath) == "function" and ctrl:NormalizeDirectoryPath(trimmed) or trimmed
 				if norm ~= "" and type(ctrl.AddDirectory) == "function" then
@@ -1623,7 +1638,7 @@ local okBoot, bootErr = pcall(function()
 
 			createSection(Tabs.Appearance, "Chams")
 			createToggle(Tabs.Appearance, "Chams Enabled", "CHAMS", false)
-			createToggle(Tabs.Appearance, "Always On Top", "CHAMS_OCCLUSION", false, nil, "Render chams highlights through walls and geometry")
+			createToggle(Tabs.Appearance, "Always On Top", "CHAMS_ALWAYS_ON_TOP", false, nil, "Render chams highlights through walls and geometry")
 
 			if version == 1 then
 				createColorPicker(Tabs.Appearance, "Fill Color", "CHAMS_FILL_COLOR")
@@ -1753,15 +1768,14 @@ local okBoot, bootErr = pcall(function()
 				pcall(Rayfield.LoadConfiguration, Rayfield)
 			else
 				local ch = ensureChangelogHelper()
-				ch.reset()
+				ch.Reset()
 				loadRemoteChangelogs()
-				ch.register(Window, { showPopupOnUpdate = true })
+				ch.Register(Window, { showPopupOnUpdate = true })
 			end
 		end)
 
 		uiBuilding = false
 		if not okBuild then
-			warn("[AXIOS UI] BuildUI failed: " .. tostring(buildErr))
 			notifyActiveUI("AXIOS UI Error", tostring(buildErr), 5, false)
 		elseif isSwitch then
 			notifyActiveUI("AXIOS UI", "Switched to Rayfield Gen " .. tostring(version), 3, true)
@@ -1776,7 +1790,7 @@ local okBoot, bootErr = pcall(function()
 				local target = pendingSwitchVersion
 				pendingSwitchVersion = nil
 				if target ~= nil then
-					BuildUI(target, true)
+					buildUI(target, true)
 				else
 					coroutine.yield()
 				end
@@ -1803,14 +1817,11 @@ local okBoot, bootErr = pcall(function()
 		end
 	end
 
-	InitializeLimbScanning()
-	InitializeTeamScanning()
-	InitializePlayerScanning()
+	initializeLimbScanning()
+	initializeTeamScanning()
+	initializePlayerScanning()
 
-	BuildUI(initialVersion)
+	buildUI(initialVersion)
 end)
 
 uiLE.loading = false
-if not okBoot then
-	warn("[AXIOS UI] Initialization failed: " .. tostring(bootErr))
-end
