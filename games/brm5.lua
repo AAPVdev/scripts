@@ -1,71 +1,41 @@
 local extender = ...
 if type(extender) ~= "table" then return end
 
-local cloneref = type(cloneref) == "function" and cloneref or function(obj) return obj end
+local cloneref           = type(cloneref) == "function" and cloneref or function(obj) return obj end
+local hasHookFunction    = type(hookfunction) == "function"
+local hasRestoreFunction = type(restorefunction) == "function"
+local hasSetStackHidden  = type(setstackhidden) == "function"
+local wrapC              = type(newcclosure) == "function" and newcclosure or function(f) return f end
 
+local function hideStackFn(fn)
+	if hasSetStackHidden and type(fn) == "function" then
+		pcall(setstackhidden, fn, true)
+	end
+	return fn
+end
+
+-- Services
 local Players = cloneref(game:GetService("Players"))
 
-local function makeConnManager()
-	if type(extender.NewConnectionManager) == "function" then
-		local cm = extender:NewConnectionManager()
-		if cm then return cm end
-	end
-	local conns = {}
-	return {
-		Connect = function(_, sig, fn, label)
-			if not sig or not fn then return nil end
-			local c = sig:Connect(fn)
-			if label ~= nil then
-				if conns[label] and conns[label].Connected then conns[label]:Disconnect() end
-				conns[label] = c
-			else
-				conns[c] = c
-			end
-			return c
-		end,
-		DisconnectAll = function()
-			for _, c in conns do
-				if c and c.Connected then c:Disconnect() end
-			end
-			table.clear(conns)
-		end,
-		Destroy = function(self)
-			self:DisconnectAll()
-		end,
-	}
-end
-
-local worldConns = makeConnManager()
-local bootConns  = makeConnManager()
-
-local localPlayer = Players.LocalPlayer
-if not localPlayer then
-	bootConns:Connect(Players:GetPropertyChangedSignal("LocalPlayer"), function()
-		localPlayer = Players.LocalPlayer
-		if localPlayer then
-			bootConns:DisconnectAll()
-		end
-	end, "WaitLP")
-end
-
+-- Modules
 if type(getnilinstances) ~= "function" then return end
 
-local worS, repS
+local worldServiceModule, replicatorServiceModule
 local nilInstances = getnilinstances()
 for i = 1, #nilInstances do
 	local inst = nilInstances[i]
 	if inst.ClassName == "ModuleScript" then
 		local name = inst.Name
 		if name == "WorldService" then
-			worS = inst
-			if repS then break end
+			worldServiceModule = inst
+			if replicatorServiceModule then break end
 		elseif name == "ReplicatorService" then
-			repS = inst
-			if worS then break end
+			replicatorServiceModule = inst
+			if worldServiceModule then break end
 		end
 	end
 end
-if not (worS and repS) then return end
+if not (worldServiceModule and replicatorServiceModule) then return end
 
 local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
 	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
@@ -81,29 +51,72 @@ if getIdentityFn then
 end
 
 if setIdentityFn then pcall(setIdentityFn, 2) end
-local okW, ws = pcall(require, worS)
-local okR, rs = pcall(require, repS)
+local okW, worldService      = pcall(require, worldServiceModule)
+local okR, replicatorService = pcall(require, replicatorServiceModule)
 if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity) end
 
-if not (okW and okR and ws and rs) then return end
-local WorldService, ReplicatorService = ws, rs
+if not (okW and okR and worldService and replicatorService) then return end
 
-local actorByModel     = setmetatable({}, { __mode = "k" })
-local actorMaxHealth   = setmetatable({}, { __mode = "k" })
+-- Helper Functions (Connection Manager)
+local function createConnectionManager()
+	if type(extender.NewConnectionManager) == "function" then
+		local cm = extender:NewConnectionManager()
+		if cm then return cm end
+	end
+	local conns = {}
+	local manager = {}
+	function manager:Track(conn, label)
+		if not conn then return nil end
+		if label ~= nil then
+			local prev = conns[label]
+			if prev and prev ~= conn and prev.Connected then
+				prev:Disconnect()
+			end
+			conns[label] = conn
+		else
+			conns[conn] = conn
+		end
+		return conn
+	end
+	function manager:Connect(sig, fn, label)
+		if not sig or not fn then return nil end
+		return self:Track(sig:Connect(fn), label)
+	end
+	function manager:DisconnectAll()
+		for _, c in conns do
+			if c and c.Connected then c:Disconnect() end
+		end
+		table.clear(conns)
+	end
+	function manager:Destroy()
+		self:DisconnectAll()
+	end
+	return manager
+end
+
+-- State
+local worldConns  = createConnectionManager()
+local bootConns   = createConnectionManager()
+local localPlayer = Players.LocalPlayer
+
+local actorByModel     = setmetatable({}, { __mode = "ks" })
+local actorMaxHealth   = setmetatable({}, { __mode = "ks" })
 local registeredOwners = setmetatable({}, { __mode = "k" })
-local playerModels     = setmetatable({}, { __mode = "kv" })
+local playerModels     = setmetatable({}, { __mode = "kvs" })
 local hookedDiedMts    = {}
 
 local scratchStaleModels = {}
 local scratchStaleOwners = {}
 
-local boundWorld        = nil
-local boundWorldDir     = nil
-local savedSettings     = nil
-local hookedCreateActor = false
-local hadOwnCreateActor = false
-local origCreateActor   = nil
+local boundWorld             = nil
+local boundWorldDir          = nil
+local savedSettings          = nil
+local hookedCreateActor      = false
+local hookedCreateActorViaFn = false
+local hadOwnCreateActor      = false
+local origCreateActor        = nil
 
+-- Helper Functions
 local function isExtenderRunning()
 	if type(extender.IsRunning) == "function" then
 		return extender:IsRunning()
@@ -129,7 +142,7 @@ local function unregisterModel(model, player)
 	end
 	local actor = actorByModel[model]
 	if actor then
-		local actors = ReplicatorService.Actors
+		local actors = replicatorService.Actors
 		if not (type(actors) == "table" and actor.UID ~= nil and actors[actor.UID] == actor) then
 			actorByModel[model]   = nil
 			actorMaxHealth[actor] = nil
@@ -153,9 +166,10 @@ local function hookActorDied(actor)
 	if type(mt) ~= "table" or hookedDiedMts[mt] then return end
 	local origDied = rawget(mt, "Died")
 	if type(origDied) ~= "function" then return end
-	hookedDiedMts[mt] = origDied
-	mt.Died = function(selfActor, ...)
-		local res = origDied(selfActor, ...)
+
+	local callOrig = origDied
+	local hookFn = hideStackFn(function(selfActor, ...)
+		local res = callOrig(selfActor, ...)
 		if not extender._destroyed and type(selfActor) == "table" then
 			local char = selfActor.Character
 			if char and type(extender.SetTargetDead) == "function" then
@@ -163,12 +177,28 @@ local function hookActorDied(actor)
 			end
 		end
 		return res
+	end)
+
+	if hasHookFunction and hasRestoreFunction then
+		local okH, realOrig = pcall(hookfunction, origDied, wrapC(hookFn))
+		if okH and type(realOrig) == "function" then
+			callOrig = realOrig
+			hookedDiedMts[mt] = { orig = origDied, viaHookFn = true }
+			return
+		end
 	end
+
+	hookedDiedMts[mt] = { orig = origDied, viaHookFn = false }
+	mt.Died = hookFn
 end
 
 local function uninstallDiedHooks()
-	for mt, origDied in hookedDiedMts do
-		mt.Died = origDied
+	for mt, rec in hookedDiedMts do
+		if rec.viaHookFn and hasRestoreFunction then
+			pcall(restorefunction, rec.orig)
+		else
+			mt.Died = rec.orig
+		end
 	end
 	table.clear(hookedDiedMts)
 end
@@ -183,9 +213,9 @@ local function registerActor(actor)
 		hookActorDied(actor)
 	end
 
-	local owner = actor.Owner
-	local isLP  = actor.IsLocalPlayer == true
-	if isLP and not owner then
+	local owner         = actor.Owner
+	local isLocalPlayer = actor.IsLocalPlayer == true
+	if isLocalPlayer and not owner then
 		owner = localPlayer
 	end
 	if not isValidPlayer(owner) then return end
@@ -204,7 +234,7 @@ local function registerActor(actor)
 	if registeredOwners[model] == owner then return end
 	registeredOwners[model] = owner
 
-	if isLP or owner == localPlayer then
+	if isLocalPlayer or owner == localPlayer then
 		extender:SetLocalCharacter(model)
 	else
 		if not extender:GetReferenceCharacter() then
@@ -216,14 +246,14 @@ end
 
 local function syncExistingActors()
 	if extender._destroyed then return end
-	local actors = ReplicatorService.Actors
+	local actors = replicatorService.Actors
 	if type(actors) == "table" then
 		for _, actor in actors do
 			registerActor(actor)
 		end
 	end
-	if ReplicatorService.LocalActor then
-		registerActor(ReplicatorService.LocalActor)
+	if replicatorService.LocalActor then
+		registerActor(replicatorService.LocalActor)
 	end
 
 	local staleCount = 0
@@ -252,13 +282,14 @@ local function syncExistingActors()
 end
 
 local function installActorHook()
-	if hookedCreateActor or type(ReplicatorService._createActor) ~= "function" then return end
-	hadOwnCreateActor = rawget(ReplicatorService, "_createActor") ~= nil
-	origCreateActor   = ReplicatorService._createActor
+	if hookedCreateActor or type(replicatorService._createActor) ~= "function" then return end
+	hadOwnCreateActor = rawget(replicatorService, "_createActor") ~= nil
+	origCreateActor   = replicatorService._createActor
 	hookedCreateActor = true
 
-	ReplicatorService._createActor = function(rs, uid, owner, payload, isZombie, pending, ...)
-		local res = origCreateActor(rs, uid, owner, payload, isZombie, pending, ...)
+	local callOrig = origCreateActor
+	local hookFn = hideStackFn(function(rs, uid, owner, payload, isZombie, pending, ...)
+		local res = callOrig(rs, uid, owner, payload, isZombie, pending, ...)
 		if not extender._destroyed then
 			local actors = rs and rs.Actors
 			local actor  = type(actors) == "table" and actors[uid] or nil
@@ -267,15 +298,32 @@ local function installActorHook()
 			end
 		end
 		return res
+	end)
+
+	if hasHookFunction and hasRestoreFunction then
+		local okH, realOrig = pcall(hookfunction, origCreateActor, wrapC(hookFn))
+		if okH and type(realOrig) == "function" then
+			callOrig = realOrig
+			hookedCreateActorViaFn = true
+			return
+		end
 	end
+
+	hookedCreateActorViaFn = false
+	replicatorService._createActor = hookFn
 end
 
 local function uninstallActorHook()
 	if not hookedCreateActor then return end
-	ReplicatorService._createActor = hadOwnCreateActor and origCreateActor or nil
-	hookedCreateActor = false
-	hadOwnCreateActor = false
-	origCreateActor   = nil
+	if hookedCreateActorViaFn and hasRestoreFunction then
+		pcall(restorefunction, origCreateActor)
+	else
+		replicatorService._createActor = hadOwnCreateActor and origCreateActor or nil
+	end
+	hookedCreateActor      = false
+	hookedCreateActorViaFn = false
+	hadOwnCreateActor      = false
+	origCreateActor        = nil
 end
 
 local function customGetPlayer(model)
@@ -300,8 +348,8 @@ local function isActorDead(actor)
 	if actor.Alive == false then return true end
 	local state = actor.CurrentState
 	if type(state) == "table" and state.Dead ~= nil then return true end
-	local h = actor.Health
-	return type(h) == "number" and h <= 0
+	local health = actor.Health
+	return type(health) == "number" and health <= 0
 end
 
 local function brm5HealthCheck(model)
@@ -318,19 +366,19 @@ local function brm5ESPHealthResolver(model)
 	if not model or model.Parent == nil then return nil, nil end
 	local actor = actorByModel[model]
 	if actor then
-		local maxH = actor.MaxHealth
-		if type(maxH) ~= "number" or maxH <= 0 then
-			local prev = actorMaxHealth[actor] or 100
-			local h    = actor.Health
-			maxH = (type(h) == "number" and h > prev) and h or prev
-			actorMaxHealth[actor] = maxH
+		local maxHealth = actor.MaxHealth
+		if type(maxHealth) ~= "number" or maxHealth <= 0 then
+			local prev   = actorMaxHealth[actor] or 100
+			local health = actor.Health
+			maxHealth = (type(health) == "number" and health > prev) and health or prev
+			actorMaxHealth[actor] = maxHealth
 		end
 		if isActorDead(actor) then
-			return 0, maxH
+			return 0, maxHealth
 		end
-		local h = actor.Health
-		if type(h) == "number" then
-			return math.max(0, h), maxH
+		local health = actor.Health
+		if type(health) == "number" then
+			return math.max(0, health), maxHealth
 		end
 	end
 	return nil, nil
@@ -339,7 +387,7 @@ end
 local function handleModelRemoved(child)
 	if not child or not child:IsA("Model") then return end
 	local actor  = actorByModel[child]
-	local actors = ReplicatorService.Actors
+	local actors = replicatorService.Actors
 	if actor and actor.UID ~= nil and type(actors) == "table" and actors[actor.UID] == actor then
 		return
 	end
@@ -373,8 +421,8 @@ local function bindActiveWorld(world)
 	end
 
 	worldConns:Connect(world.ChildRemoved, handleModelRemoved, "WorldRemoved")
-	if type(WorldService.Changed) == "table" and type(WorldService.Changed.Connect) == "function" then
-		worldConns:Connect(WorldService.Changed, function()
+	if type(worldService.Changed) == "table" and type(worldService.Changed.Connect) == "function" then
+		worldConns:Connect(worldService.Changed, function()
 			if not extender._destroyed then
 				syncExistingActors()
 			end
@@ -382,6 +430,7 @@ local function bindActiveWorld(world)
 	end
 end
 
+-- Core Logic
 local function cleanup()
 	uninstallActorHook()
 	uninstallDiedHooks()
@@ -432,7 +481,17 @@ local function setup()
 	end
 
 	installActorHook()
-	bindActiveWorld(WorldService.ActiveWorld)
+	bindActiveWorld(worldService.ActiveWorld)
+end
+
+-- Connections / Init
+if not localPlayer then
+	bootConns:Connect(Players:GetPropertyChangedSignal("LocalPlayer"), function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer then
+			bootConns:DisconnectAll()
+		end
+	end, "WaitLP")
 end
 
 extender:Set("CUSTOM_CHARACTER_SYSTEM", true)
