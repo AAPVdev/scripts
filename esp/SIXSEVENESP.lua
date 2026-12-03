@@ -1,27 +1,32 @@
 local cloneref  = type(cloneref) == "function" and cloneref or function(obj) return obj end
 local globalEnv = type(getgenv) == "function" and getgenv() or _G
 
+-- Services
 local Players          = cloneref(game:GetService("Players"))
 local RunService       = cloneref(game:GetService("RunService"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local Workspace        = cloneref(game:GetService("Workspace"))
 
+-- Constants / Config
 local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
 local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
 
-local localPlayer = Players.LocalPlayer
-if not localPlayer then
-	local conn
-	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
-		localPlayer = Players.LocalPlayer
-		if localPlayer and conn then
-			conn:Disconnect()
-			conn = nil
-		end
-	end)
-end
+local OBB_CORNER_SIGNS = {
+	{ -1, -1, -1 },
+	{ -1,  1, -1 },
+	{ -1,  1,  1 },
+	{ -1, -1,  1 },
+	{  1, -1, -1 },
+	{  1,  1, -1 },
+	{  1,  1,  1 },
+	{  1, -1,  1 },
+}
 
+-- State
+local localPlayer       = Players.LocalPlayer
 local cachedLimbBlocked = nil
+
+-- Helper Functions
 local function getLimbBlockedMap()
 	if cachedLimbBlocked then
 		return cachedLimbBlocked
@@ -273,8 +278,24 @@ local BUCKET_BASE_TYPE = {
 	ArrowOutline = "Triangle",
 }
 
+local function setDrawingZIndex(obj, z)
+	obj.ZIndex = z
+end
+
+local function setDrawingFont(obj, font)
+	obj.Font = font
+end
+
+local function removeDrawingRaw(obj)
+	obj:Remove()
+end
+
+local function destroyDrawingRaw(obj)
+	obj:Destroy()
+end
+
 local function setZIndexSafe(obj, z)
-	pcall(function() obj.ZIndex = z end)
+	pcall(setDrawingZIndex, obj, z)
 end
 
 local function createDrawingSlot(bucketKind)
@@ -300,7 +321,7 @@ local function createDrawingSlot(bucketKind)
 	if bucketKind == "Text" then
 		obj.Center  = true
 		obj.Outline = true
-		pcall(function() obj.Font = DEFAULT_FONT end)
+		pcall(setDrawingFont, obj, DEFAULT_FONT)
 		setZIndexSafe(obj, ZINDEX_LABELS)
 	elseif bucketKind == "Line" then
 		obj.Thickness = 1
@@ -362,6 +383,38 @@ local function setSlotLine(slot, x1, y1, v1, x2, y2, v2, color)
 		slot.x2 = x2
 		slot.y2 = y2
 		raw.To  = v2 or Vector2.new(x2, y2)
+	end
+	if color and slot.col ~= color then
+		slot.col  = color
+		raw.Color = color
+	end
+	if not slot.vis then
+		slot.vis    = true
+		raw.Visible = true
+	end
+end
+
+local function setSlotLineCached(slot, x1, y1, vecArr, idx1, x2, y2, idx2, color)
+	local raw = slot.raw
+	if slot.x1 ~= x1 or slot.y1 ~= y1 then
+		local v1 = vecArr[idx1]
+		if not v1 then
+			v1 = Vector2.new(x1, y1)
+			vecArr[idx1] = v1
+		end
+		slot.x1  = x1
+		slot.y1  = y1
+		raw.From = v1
+	end
+	if slot.x2 ~= x2 or slot.y2 ~= y2 then
+		local v2 = vecArr[idx2]
+		if not v2 then
+			v2 = Vector2.new(x2, y2)
+			vecArr[idx2] = v2
+		end
+		slot.x2 = x2
+		slot.y2 = y2
+		raw.To  = v2
 	end
 	if color and slot.col ~= color then
 		slot.col  = color
@@ -449,110 +502,194 @@ end
 
 local function destroyDrawingObject(obj)
 	if not obj then return end
-	local ok = pcall(function() obj:Remove() end)
+	local ok = pcall(removeDrawingRaw, obj)
 	if not ok then
-		pcall(function() obj:Destroy() end)
+		pcall(destroyDrawingRaw, obj)
 	end
 end
 
-local function newBucket(kind)
-	return { Kind = kind, Slots = {}, Counter = 1, PrevHighWater = 0 }
-end
+local POOL_KINDS = {
+	"Line",
+	"HealthBg",
+	"HealthFill",
+	"Text",
+	"BoxOutline",
+	"BoxInline",
+	"Triangle",
+	"ArrowOutline",
+}
 
-local function acquireBucketSlot(bucket)
-	local idx  = bucket.Counter
-	local slot = bucket.Slots[idx]
-	if not slot then
-		slot = createDrawingSlot(bucket.Kind)
-		if not slot then return nil end
-		bucket.Slots[idx] = slot
+local DrawingPool = {}
+DrawingPool.__index = DrawingPool
+
+function DrawingPool.new()
+	local free = {}
+	for i = 1, #POOL_KINDS do
+		free[POOL_KINDS[i]] = {}
 	end
-	bucket.Counter = idx + 1
-	return slot
+	return setmetatable({ _free = free }, DrawingPool)
 end
 
-local Pool = {}
-Pool.__index = Pool
-
-function Pool.new()
-	local line         = newBucket("Line")
-	local healthBg     = newBucket("HealthBg")
-	local healthFill   = newBucket("HealthFill")
-	local text         = newBucket("Text")
-	local boxOutline   = newBucket("BoxOutline")
-	local boxInline    = newBucket("BoxInline")
-	local triangle     = newBucket("Triangle")
-	local arrowOutline = newBucket("ArrowOutline")
-
-	return setmetatable({
-		Line         = line,
-		HealthBg     = healthBg,
-		HealthFill   = healthFill,
-		Text         = text,
-		BoxOutline   = boxOutline,
-		BoxInline    = boxInline,
-		Triangle     = triangle,
-		ArrowOutline = arrowOutline,
-		_all         = { line, healthBg, healthFill, text, boxOutline, boxInline, triangle, arrowOutline },
-	}, Pool)
+function DrawingPool:Acquire(kind)
+	local bucket = self._free[kind]
+	local n      = bucket and #bucket or 0
+	if n > 0 then
+		local slot = bucket[n]
+		bucket[n] = nil
+		return slot
+	end
+	return createDrawingSlot(kind)
 end
 
-function Pool:BeginFrame()
-	local all = self._all
-	for i = 1, #all do
-		local bucket = all[i]
-		bucket.PrevHighWater = bucket.Counter - 1
-		bucket.Counter       = 1
+function DrawingPool:Release(kind, slot)
+	if not slot then return end
+	if slot.vis then
+		slot.vis         = false
+		slot.raw.Visible = false
+	end
+	local bucket = self._free[kind]
+	if bucket then
+		bucket[#bucket + 1] = slot
 	end
 end
 
-function Pool:EndFrame()
-	local all = self._all
-	for i = 1, #all do
-		local bucket = all[i]
-		local used   = bucket.Counter - 1
-		local prev   = bucket.PrevHighWater
-		local slots  = bucket.Slots
-		for j = used + 1, prev do
-			local slot = slots[j]
-			if slot and slot.vis then
-				slot.vis         = false
-				slot.raw.Visible = false
+function DrawingPool:Destroy()
+	local free = self._free
+	for i = 1, #POOL_KINDS do
+		local bucket = free[POOL_KINDS[i]]
+		if bucket then
+			for j = 1, #bucket do
+				local slot = bucket[j]
+				if slot then
+					destroyDrawingObject(slot.raw)
+				end
 			end
+			table.clear(bucket)
 		end
 	end
 end
 
-function Pool:Reset()
-	local all = self._all
-	for i = 1, #all do
-		local bucket = all[i]
-		bucket.Counter       = 1
-		bucket.PrevHighWater = 0
-		local slots = bucket.Slots
-		for j = 1, #slots do
-			local slot = slots[j]
-			if slot and slot.vis then
-				slot.vis         = false
-				slot.raw.Visible = false
-			end
+local function newTargetDraw()
+	return {
+		visible      = false,
+		boxOutline   = nil,
+		boxInline    = nil,
+		boxLines     = nil,
+		box3DLines   = nil,
+		box3DUsed    = 0,
+		tracer       = nil,
+		healthBg     = nil,
+		healthFill   = nil,
+		label        = nil,
+		arrowOutline = nil,
+		arrowFill    = nil,
+		arrowLines   = nil,
+		skelLines    = nil,
+		skelUsed     = 0,
+	}
+end
+
+local function hideSlot(slot)
+	if slot and slot.vis then
+		slot.vis         = false
+		slot.raw.Visible = false
+	end
+end
+
+local function hide2DBox(draw)
+	hideSlot(draw.boxOutline)
+	hideSlot(draw.boxInline)
+	local boxLines = draw.boxLines
+	if boxLines then
+		for i = 1, 4 do
+			hideSlot(boxLines[i])
 		end
 	end
 end
 
-function Pool:Destroy()
-	local all = self._all
-	for i = 1, #all do
-		local slots = all[i].Slots
-		for j = 1, #slots do
-			local slot = slots[j]
-			if slot then
-				destroyDrawingObject(slot.raw)
-			end
+local function hide3DBox(draw)
+	local lines = draw.box3DLines
+	local used  = draw.box3DUsed
+	if lines and used > 0 then
+		for i = 1, used do
+			hideSlot(lines[i])
 		end
-		table.clear(slots)
 	end
-	table.clear(all)
+	draw.box3DUsed = 0
+end
+
+local function hideArrow(draw)
+	hideSlot(draw.arrowOutline)
+	hideSlot(draw.arrowFill)
+	local arrowLines = draw.arrowLines
+	if arrowLines then
+		hideSlot(arrowLines[1])
+		hideSlot(arrowLines[2])
+	end
+end
+
+local function hideSkeleton(draw)
+	local lines = draw.skelLines
+	local used  = draw.skelUsed
+	if lines and used > 0 then
+		for i = 1, used do
+			hideSlot(lines[i])
+		end
+	end
+	draw.skelUsed = 0
+end
+
+local function hideTargetDraw(draw)
+	if not draw or not draw.visible then return end
+	draw.visible = false
+	hide2DBox(draw)
+	hide3DBox(draw)
+	hideSlot(draw.tracer)
+	hideSlot(draw.healthBg)
+	hideSlot(draw.healthFill)
+	hideSlot(draw.label)
+	hideArrow(draw)
+	hideSkeleton(draw)
+end
+
+local function releaseTargetDraw(pool, draw)
+	if not draw then return end
+	draw.visible = false
+	if draw.boxOutline then pool:Release("BoxOutline", draw.boxOutline); draw.boxOutline = nil end
+	if draw.boxInline then pool:Release("BoxInline", draw.boxInline); draw.boxInline = nil end
+	if draw.boxLines then
+		for i = 1, 4 do
+			if draw.boxLines[i] then pool:Release("Line", draw.boxLines[i]) end
+		end
+		draw.boxLines = nil
+	end
+	if draw.box3DLines then
+		local lines = draw.box3DLines
+		for i = 1, #lines do
+			pool:Release("Line", lines[i])
+		end
+		draw.box3DLines = nil
+	end
+	draw.box3DUsed = 0
+	if draw.tracer then pool:Release("Line", draw.tracer); draw.tracer = nil end
+	if draw.healthBg then pool:Release("HealthBg", draw.healthBg); draw.healthBg = nil end
+	if draw.healthFill then pool:Release("HealthFill", draw.healthFill); draw.healthFill = nil end
+	if draw.label then pool:Release("Text", draw.label); draw.label = nil end
+	if draw.arrowOutline then pool:Release("ArrowOutline", draw.arrowOutline); draw.arrowOutline = nil end
+	if draw.arrowFill then pool:Release("Triangle", draw.arrowFill); draw.arrowFill = nil end
+	if draw.arrowLines then
+		if draw.arrowLines[1] then pool:Release("Line", draw.arrowLines[1]) end
+		if draw.arrowLines[2] then pool:Release("Line", draw.arrowLines[2]) end
+		draw.arrowLines = nil
+	end
+	if draw.skelLines then
+		local lines = draw.skelLines
+		for i = 1, #lines do
+			pool:Release("Line", lines[i])
+		end
+		draw.skelLines = nil
+	end
+	draw.skelUsed = 0
 end
 
 local scratchChildPartMap = {}
@@ -664,13 +801,13 @@ local scratchBoneOK   = {}
 local scratchBoneVec  = {}
 local staggerCounter  = 0
 
-local camX, camY, camZ = 0, 0, 0
-local r00, r01, r02    = 1, 0, 0
-local r10, r11, r12    = 0, 1, 0
-local r20, r21, r22    = 0, 0, 1
-local vpX, vpY         = 0, 0
-local halfWX, halfHY   = 0, 0
-local focal            = 500
+local camPos         = vector.zero
+local camRight       = vector.create(1, 0, 0)
+local camUp          = vector.create(0, 1, 0)
+local camLook        = vector.create(0, 0, -1)
+local vpX, vpY       = 0, 0
+local halfWX, halfHY = 0, 0
+local focal          = 500
 
 local SIXSEVENESP = {}
 SIXSEVENESP.__index = SIXSEVENESP
@@ -697,11 +834,11 @@ function SIXSEVENESP.new(config)
 	self._count           = 0
 	self._hadTargets      = false
 	self._meta            = {}
-	self._hintRoot        = setmetatable({}, { __mode = "k" })
-	self._hintHum         = setmetatable({}, { __mode = "k" })
+	self._hintRoot        = setmetatable({}, { __mode = "ks" })
+	self._hintHum         = setmetatable({}, { __mode = "ks" })
 	self._toUntrack       = {}
 	self._customLocalChar = nil
-	self._pool            = Pool.new()
+	self._pool            = DrawingPool.new()
 	self._connections     = {}
 	self._running         = false
 	self._destroyed       = false
@@ -721,8 +858,9 @@ function SIXSEVENESP.new(config)
 	self._cachedFOVMode      = nil
 	self._cachedFocalLen     = 500
 	self._cachedTracerBottom = Vector2.new(0, 0)
+	self._cachedTracerCenter = Vector2.new(0, 0)
+	self._cachedTracerTop    = Vector2.new(0, 10)
 	self._cachedTracerTopX   = 0
-	self._camPosVec          = nil
 
 	self._worldStride            = 1
 	self._boneStride             = 1
@@ -757,6 +895,16 @@ function SIXSEVENESP:_resetHealthCache()
 	end
 end
 
+function SIXSEVENESP:_hideAllDraws()
+	local metas = self._metas
+	for i = 1, self._count do
+		local meta = metas[i]
+		if meta and meta.draw then
+			hideTargetDraw(meta.draw)
+		end
+	end
+end
+
 function SIXSEVENESP:SetOptions(options)
 	if self._destroyed or type(options) ~= "table" then return end
 	local wasEnabled = self.Enabled
@@ -771,7 +919,7 @@ function SIXSEVENESP:SetOptions(options)
 	self.Enabled         = self.Config.Enabled ~= false
 	self._forceNextFrame = true
 	if wasEnabled and not self.Enabled then
-		self._pool:Reset()
+		self:_hideAllDraws()
 	end
 end
 
@@ -792,7 +940,7 @@ function SIXSEVENESP:Set(key, value)
 		local wasEnabled = self.Enabled
 		self.Enabled = self.Config.Enabled ~= false
 		if wasEnabled and not self.Enabled then
-			self._pool:Reset()
+			self:_hideAllDraws()
 		end
 	end
 end
@@ -831,7 +979,7 @@ function SIXSEVENESP:Track(model, rootOrHint, humHint)
 		end
 	end
 
-	if typeof(hHint) == "Instance" and hHint:IsA("Humanoid") and hHint.Parent ~= nil then
+	if typeof(hHint) == "Instance" and hHint.ClassName == "Humanoid" and hHint.Parent ~= nil then
 		self._hintHum[model] = hHint
 		local existingMeta = self._meta[model]
 		if existingMeta and (not existingMeta.hum or existingMeta.hum.Parent == nil) then
@@ -861,6 +1009,9 @@ function SIXSEVENESP:Untrack(model)
 			meta._destroyingConn:Disconnect()
 			meta._destroyingConn = nil
 		end
+		if meta.draw then
+			releaseTargetDraw(self._pool, meta.draw)
+		end
 	end
 	local idx = self._index[model]
 	if idx then
@@ -885,12 +1036,16 @@ function SIXSEVENESP:Untrack(model)
 end
 
 function SIXSEVENESP:ClearCharacters()
+	local pool = self._pool
 	for _, meta in self._meta do
 		if meta._ancestryConn then
 			meta._ancestryConn:Disconnect()
 		end
 		if meta._destroyingConn then
 			meta._destroyingConn:Disconnect()
+		end
+		if meta.draw then
+			releaseTargetDraw(pool, meta.draw)
 		end
 	end
 	table.clear(self._models)
@@ -924,17 +1079,17 @@ function SIXSEVENESP:GetMeta(model)
 	local freq              = math.max(1, self.Config.LOD.OcclusionFrequency or 4)
 	local staticBBoxSize    = hum and DEFAULT_RIG_BBOX_SIZE or computeUnextendedBBoxSize(model, root)
 
+	local numBones          = #boneParts
 	staggerCounter = (staggerCounter + 1) % 12
 
 	meta = {
+		draw              = newTargetDraw(),
 		hum               = hum,
 		humCheckFrame     = 0,
 		boneParts         = boneParts,
 		boneLinks         = links,
-		boneWX            = {},
-		boneWY            = {},
-		boneWZ            = {},
-		boneAlive         = {},
+		bonePos           = numBones > 0 and table.create(numBones) or {},
+		boneAlive         = numBones > 0 and table.create(numBones) or {},
 		boneWorldFrame    = -100,
 		boneRetryFrame    = 0,
 		boneRetries       = 0,
@@ -942,12 +1097,10 @@ function SIXSEVENESP:GetMeta(model)
 		stagger           = staggerCounter,
 		root              = root,
 		rootCF            = nil,
-		px                = 0,
-		py                = 0,
-		pz                = 0,
-		ux                = 0,
-		uy                = 1,
-		uz                = 0,
+		rootPos           = vector.zero,
+		rootRight         = vector.create(1, 0, 0),
+		rootUp            = vector.create(0, 1, 0),
+		rootLook          = vector.create(0, 0, -1),
 		rootWorldFrame    = -100,
 		noFallbackRootAt  = 0,
 		staticBBoxSize    = staticBBoxSize,
@@ -1000,27 +1153,23 @@ function SIXSEVENESP:GetMeta(model)
 	return meta
 end
 
-local function projectScalars(px, py, pz)
-	local dx    = px - camX
-	local dy    = py - camY
-	local dz    = pz - camZ
-	local depth = -(dx * r02 + dy * r12 + dz * r22)
+local function projectVec(pos)
+	local d     = pos - camPos
+	local depth = vector.dot(d, camLook)
 	if depth <= 0 then
 		return 0, 0, depth, false
 	end
 	local scale = focal / depth
-	local sx    = halfWX + (dx * r00 + dy * r10 + dz * r20) * scale
-	local sy    = halfHY - (dx * r01 + dy * r11 + dz * r21) * scale
+	local sx    = halfWX + vector.dot(d, camRight) * scale
+	local sy    = halfHY - vector.dot(d, camUp) * scale
 	local ok    = sx >= 0 and sx <= vpX and sy >= 0 and sy <= vpY
 	return sx, sy, depth, ok
 end
 
-local function computeScreenDirectionXYZ(px, py, pz)
-	local dx  = px - camX
-	local dy  = py - camY
-	local dz  = pz - camZ
-	local rx  = dx * r00 + dy * r10 + dz * r20
-	local ry  = -(dx * r01 + dy * r11 + dz * r21)
+local function computeScreenDirection(pos)
+	local d   = pos - camPos
+	local rx  = vector.dot(d, camRight)
+	local ry  = -vector.dot(d, camUp)
 	local len = math.sqrt(rx * rx + ry * ry)
 	if len == 0 then
 		return halfWX, halfHY, 0, -1
@@ -1029,16 +1178,14 @@ local function computeScreenDirectionXYZ(px, py, pz)
 	return halfWX, halfHY, rx * inv, ry * inv
 end
 
-local function compute2DBoxBounds(size, px, py, pz, ux, uy, uz, rootDepth, rootOnScreen)
+local function compute2DBoxBounds(size, rootPos, rootUp, rootDepth, rootOnScreen)
 	if not rootOnScreen or rootDepth <= 0 then
 		return false, 0, 0, 0, 0
 	end
 
-	local halfH = size.Y * 0.5
-	local hx, hy, hz = ux * halfH, uy * halfH, uz * halfH
-
-	local topX, topY, topZ = projectScalars(px + hx, py + hy, pz + hz)
-	local botX, botY, botZ = projectScalars(px - hx, py - hy, pz - hz)
+	local hVec = rootUp * (size.Y * 0.5)
+	local topX, topY, topZ = projectVec(rootPos + hVec)
+	local botX, botY, botZ = projectVec(rootPos - hVec)
 
 	if topZ <= 0 or botZ <= 0 then
 		return false, 0, 0, 0, 0
@@ -1063,43 +1210,29 @@ local function compute2DBoxBounds(size, px, py, pz, ux, uy, uz, rootDepth, rootO
 	return true, x1, y1, x2, y2
 end
 
-local function projectBoxCorner(idx, wx, wy, wz)
-	local sx, sy, depth, onScr = projectScalars(wx, wy, wz)
-	local isOk = onScr and depth > 0
-	scratchCornerX[idx] = sx // 1
-	scratchCornerY[idx] = sy // 1
-	scratchValid[idx]   = isOk
-	return isOk
-end
+local function compute3DBoxScalarCorners(rootPos, rootRight, rootUp, rootLook, size)
+	local hx = rootRight * (size.X * 0.5)
+	local hy = rootUp    * (size.Y * 0.5)
+	local hz = rootLook  * (size.Z * 0.5)
 
-local function compute3DBoxScalarCorners(cframe, size)
-	local center = cframe.Position
-	local hx     = cframe.XVector * (size.X * 0.5)
-	local hy     = cframe.YVector * (size.Y * 0.5)
-	local hz     = cframe.ZVector * (size.Z * 0.5)
-
-	local nx = center - hx
-	local px = center + hx
-
-	local nxx, nxy, nxz = nx.X, nx.Y, nx.Z
-	local pxx, pxy, pxz = px.X, px.Y, px.Z
-	local hyx, hyy, hyz = hy.X, hy.Y, hy.Z
-	local hzx, hzy, hzz = hz.X, hz.Y, hz.Z
-
-	local anyVisible = projectBoxCorner(1, nxx - hyx - hzx, nxy - hyy - hzy, nxz - hyz - hzz)
-	if projectBoxCorner(2, nxx + hyx - hzx, nxy + hyy - hzy, nxz + hyz - hzz) then anyVisible = true end
-	if projectBoxCorner(3, nxx + hyx + hzx, nxy + hyy + hzy, nxz + hyz + hzz) then anyVisible = true end
-	if projectBoxCorner(4, nxx - hyx + hzx, nxy - hyy + hzy, nxz - hyz + hzz) then anyVisible = true end
-	if projectBoxCorner(5, pxx - hyx - hzx, pxy - hyy - hzy, pxz - hyz - hzz) then anyVisible = true end
-	if projectBoxCorner(6, pxx + hyx - hzx, pxy + hyy - hzy, pxz + hyz - hzz) then anyVisible = true end
-	if projectBoxCorner(7, pxx + hyx + hzx, pxy + hyy + hzy, pxz + hyz + hzz) then anyVisible = true end
-	if projectBoxCorner(8, pxx - hyx + hzx, pxy - hyy + hzy, pxz - hyz + hzz) then anyVisible = true end
+	local anyVisible = false
+	for idx = 1, 8 do
+		local signs = OBB_CORNER_SIGNS[idx]
+		local sx, sy, depth, onScr = projectVec(rootPos + hx * signs[1] + hy * signs[2] + hz * signs[3])
+		local isOk = onScr and depth > 0
+		scratchCornerX[idx] = sx // 1
+		scratchCornerY[idx] = sy // 1
+		scratchValid[idx]   = isOk
+		if isOk then
+			anyVisible = true
+		end
+	end
 
 	if not anyVisible then return nil end
 	return scratchCornerX, scratchCornerY, scratchValid
 end
 
-local function updateUnionOBB(meta, model, rootCF, playerCache)
+local function updateUnionOBB(meta, model, rootPos, rootRight, rootUp, rootLook, playerCache)
 	local entry = playerCache and playerCache[model]
 	local limb  = entry and entry.Limb
 	if not (limb and limb.Parent ~= nil) then
@@ -1113,13 +1246,20 @@ local function updateUnionOBB(meta, model, rootCF, playerCache)
 		return
 	end
 
-	local relCF = rootCF:ToObjectSpace(limb.CFrame)
-	local lx, ly, lz, m00, m01, m02, m10, m11, m12, m20, m21, m22 = relCF:GetComponents()
+	local limbCF = limb.CFrame
+	local d      = limbCF.Position - rootPos
+	local lx     = vector.dot(d, rootRight)
+	local ly     = vector.dot(d, rootUp)
+	local lz     = vector.dot(d, rootLook)
+
+	local lR = limbCF.RightVector
+	local lU = limbCF.UpVector
+	local lL = limbCF.LookVector
 
 	local hx, hy, hz = limbSize.X * 0.5, limbSize.Y * 0.5, limbSize.Z * 0.5
-	local ex = math.abs(m00) * hx + math.abs(m01) * hy + math.abs(m02) * hz
-	local ey = math.abs(m10) * hx + math.abs(m11) * hy + math.abs(m12) * hz
-	local ez = math.abs(m20) * hx + math.abs(m21) * hy + math.abs(m22) * hz
+	local ex = math.abs(vector.dot(rootRight, lR)) * hx + math.abs(vector.dot(rootRight, lU)) * hy + math.abs(vector.dot(rootRight, lL)) * hz
+	local ey = math.abs(vector.dot(rootUp, lR))    * hx + math.abs(vector.dot(rootUp, lU))    * hy + math.abs(vector.dot(rootUp, lL))    * hz
+	local ez = math.abs(vector.dot(rootLook, lR))  * hx + math.abs(vector.dot(rootLook, lU))  * hy + math.abs(vector.dot(rootLook, lL))  * hz
 
 	local baseSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
 	local bhx, bhy, bhz = baseSize.X * 0.5, baseSize.Y * 0.5, baseSize.Z * 0.5
@@ -1131,36 +1271,29 @@ local function updateUnionOBB(meta, model, rootCF, playerCache)
 	local minZ = math.min(-bhz, lz - ez)
 	local maxZ = math.max( bhz, lz + ez)
 
-	meta.boxOffX = (minX + maxX) * 0.5
-	meta.boxOffY = (minY + maxY) * 0.5
-	meta.boxOffZ = (minZ + maxZ) * 0.5
+	meta.boxOffX  = (minX + maxX) * 0.5
+	meta.boxOffY  = (minY + maxY) * 0.5
+	meta.boxOffZ  = (minZ + maxZ) * 0.5
 	meta.boxSizeX = maxX - minX
 	meta.boxSizeY = maxY - minY
 	meta.boxSizeZ = maxZ - minZ
 	meta.hasResizedLimb = true
 end
 
-local function projectOBBCorners(rootCF, offX, offY, offZ, sizeX, sizeY, sizeZ)
-	local rx, ry, rz, x0, y0, z0, x1, y1, z1, x2, y2, z2 = rootCF:GetComponents()
-	local cx = rx + x0 * offX + y0 * offY + z0 * offZ
-	local cy = ry + x1 * offX + y1 * offY + z1 * offZ
-	local cz = rz + x2 * offX + y2 * offY + z2 * offZ
-
-	local halfX, halfY, halfZ = sizeX * 0.5, sizeY * 0.5, sizeZ * 0.5
-	local hxx, hxy, hxz = x0 * halfX, x1 * halfX, x2 * halfX
-	local hyx, hyy, hyz = y0 * halfY, y1 * halfY, y2 * halfY
-	local hzx, hzy, hzz = z0 * halfZ, z1 * halfZ, z2 * halfZ
-
-	local nxx, nxy, nxz = cx - hxx, cy - hxy, cz - hxz
-	local pxx, pxy, pxz = cx + hxx, cy + hxy, cz + hxz
+local function projectOBBCorners(rootPos, rootRight, rootUp, rootLook, offX, offY, offZ, sizeX, sizeY, sizeZ)
+	local center = rootPos + rootRight * offX + rootUp * offY + rootLook * offZ
+	local hx     = rootRight * (sizeX * 0.5)
+	local hy     = rootUp    * (sizeY * 0.5)
+	local hz     = rootLook  * (sizeZ * 0.5)
 
 	local any3D   = false
 	local inFront = 0
 	local minSX, maxSX =  math.huge, -math.huge
 	local minSY, maxSY =  math.huge, -math.huge
 
-	local function pushCorner(idx, wx, wy, wz)
-		local sx, sy, depth, onScr = projectScalars(wx, wy, wz)
+	for idx = 1, 8 do
+		local signs = OBB_CORNER_SIGNS[idx]
+		local sx, sy, depth, onScr = projectVec(center + hx * signs[1] + hy * signs[2] + hz * signs[3])
 		local isOk = onScr and depth > 0
 		scratchCornerX[idx] = sx // 1
 		scratchCornerY[idx] = sy // 1
@@ -1176,15 +1309,6 @@ local function projectOBBCorners(rootCF, offX, offY, offZ, sizeX, sizeY, sizeZ)
 			if sy > maxSY then maxSY = sy end
 		end
 	end
-
-	pushCorner(1, nxx - hyx - hzx, nxy - hyy - hzy, nxz - hyz - hzz)
-	pushCorner(2, nxx + hyx - hzx, nxy + hyy - hzy, nxz + hyz - hzz)
-	pushCorner(3, nxx + hyx + hzx, nxy + hyy + hzy, nxz + hyz + hzz)
-	pushCorner(4, nxx - hyx + hzx, nxy - hyy + hzy, nxz - hyz + hzz)
-	pushCorner(5, pxx - hyx - hzx, pxy - hyy - hzy, pxz - hyz - hzz)
-	pushCorner(6, pxx + hyx - hzx, pxy + hyy - hzy, pxz + hyz - hzz)
-	pushCorner(7, pxx + hyx + hzx, pxy + hyy + hzy, pxz + hyz + hzz)
-	pushCorner(8, pxx - hyx + hzx, pxy - hyy + hzy, pxz - hyz + hzz)
 
 	local has2D = false
 	local bx1, by1, bx2, by2 = 0, 0, 0, 0
@@ -1203,7 +1327,7 @@ local function projectOBBCorners(rootCF, offX, offY, offZ, sizeX, sizeY, sizeZ)
 	return has2D, bx1, by1, bx2, by2, any3D
 end
 
-function SIXSEVENESP:IsObstructedThrottled(px, py, pz, model, localChar, meta, frame)
+function SIXSEVENESP:IsObstructedThrottled(delta, distSq, model, localChar, meta, frame)
 	if self.Config.LOD.OcclusionEnabled == false then
 		meta.occluded = false
 		return false
@@ -1220,20 +1344,10 @@ function SIXSEVENESP:IsObstructedThrottled(px, py, pz, model, localChar, meta, f
 	meta.occludeAt               = frame
 	self._occlusionDoneThisFrame = self._occlusionDoneThisFrame + 1
 
-	local dx = px - camX
-	local dy = py - camY
-	local dz = pz - camZ
-	if (dx * dx + dy * dy + dz * dz) < 0.000001 then
+	if distSq < 0.000001 then
 		meta.occluded = false
 		return false
 	end
-
-	local camPos = self._camPosVec
-	if not camPos then
-		camPos = Vector3.new(camX, camY, camZ)
-		self._camPosVec = camPos
-	end
-	local dir = Vector3.new(dx, dy, dz)
 
 	local rp = meta.rayParams
 	if not rp then
@@ -1257,7 +1371,7 @@ function SIXSEVENESP:IsObstructedThrottled(px, py, pz, model, localChar, meta, f
 		rp.FilterDescendantsInstances = ignoreList
 	end
 
-	local result = Workspace:Raycast(camPos, dir, rp)
+	local result = Workspace:Raycast(camPos, delta, rp)
 
 	local solid = false
 	if result then
@@ -1274,8 +1388,8 @@ function SIXSEVENESP:IsObstructedThrottled(px, py, pz, model, localChar, meta, f
 	return solid
 end
 
-function SIXSEVENESP:_drawOffscreenArrowFast(px, py, pz, color)
-	local cx, cy, dirX, dirY = computeScreenDirectionXYZ(px, py, pz)
+function SIXSEVENESP:_drawOffscreenArrowFast(draw, rootPos, color)
+	local cx, cy, dirX, dirY = computeScreenDirection(rootPos)
 	if not cx then return end
 
 	local radius = math.clamp(math.min(cx, cy) * RADAR_RADIUS_FACTOR, RADAR_MIN_RADIUS, RADAR_MAX_RADIUS)
@@ -1291,10 +1405,18 @@ function SIXSEVENESP:_drawOffscreenArrowFast(px, py, pz, color)
 	local cx2 = (baseX - perpX) // 1
 	local cy2 = (baseY - perpY) // 1
 
-	local pool    = self._pool
-	local outline = acquireBucketSlot(pool.ArrowOutline)
-	local tri     = acquireBucketSlot(pool.Triangle)
+	local pool = self._pool
+	local tri  = draw.arrowFill
+	if not tri and supportsTriangle then
+		tri = pool:Acquire("Triangle")
+		draw.arrowFill = tri
+	end
 	if tri then
+		local outline = draw.arrowOutline
+		if not outline then
+			outline = pool:Acquire("ArrowOutline")
+			draw.arrowOutline = outline
+		end
 		local pA, pB, pC
 		if (outline and (outline.x1 ~= tipX or outline.y1 ~= tipY)) or (tri.x1 ~= tipX or tri.y1 ~= tipY) then
 			pA = Vector2.new(tipX, tipY)
@@ -1310,21 +1432,40 @@ function SIXSEVENESP:_drawOffscreenArrowFast(px, py, pz, color)
 		end
 		setSlotTriangle(tri, tipX, tipY, pA, bx, by, pB, cx2, cy2, pC, color)
 	else
-		local l1 = acquireBucketSlot(pool.Line)
-		local l2 = acquireBucketSlot(pool.Line)
-		if l1 and l2 then
-			local pTip = Vector2.new(tipX, tipY)
+		local lines = draw.arrowLines
+		if not lines then
+			local l1 = pool:Acquire("Line")
+			local l2 = pool:Acquire("Line")
+			if l1 and l2 then
+				lines = { l1, l2 }
+				draw.arrowLines = lines
+			end
+		end
+		if lines then
+			local l1, l2 = lines[1], lines[2]
+			local pTip
+			if l1.x1 ~= tipX or l1.y1 ~= tipY or l2.x1 ~= tipX or l2.y1 ~= tipY then
+				pTip = Vector2.new(tipX, tipY)
+			end
 			setSlotLine(l1, tipX, tipY, pTip, bx, by, nil, color)
 			setSlotLine(l2, tipX, tipY, pTip, cx2, cy2, nil, color)
 		end
 	end
 end
 
-function SIXSEVENESP:_draw2DBoxFast(x1, y1, x2, y2, color)
-	local pool       = self._pool
-	local boxOutline = acquireBucketSlot(pool.BoxOutline)
-	local boxInline  = acquireBucketSlot(pool.BoxInline)
+function SIXSEVENESP:_draw2DBoxFast(draw, x1, y1, x2, y2, color)
+	local pool      = self._pool
+	local boxInline = draw.boxInline
+	if not boxInline and supportsSquare then
+		boxInline = pool:Acquire("BoxInline")
+		draw.boxInline = boxInline
+	end
 	if boxInline then
+		local boxOutline = draw.boxOutline
+		if not boxOutline then
+			boxOutline = pool:Acquire("BoxOutline")
+			draw.boxOutline = boxOutline
+		end
 		local w = x2 - x1
 		local h = y2 - y1
 		local posVec, sizeVec
@@ -1341,30 +1482,54 @@ function SIXSEVENESP:_draw2DBoxFast(x1, y1, x2, y2, color)
 		return
 	end
 
-	local lineBucket = pool.Line
-	local top = acquireBucketSlot(lineBucket)
-	if not top then return end
+	local lines = draw.boxLines
+	if not lines then
+		local top = pool:Acquire("Line")
+		if not top then return end
+		lines = {
+			top,
+			pool:Acquire("Line"),
+			pool:Acquire("Line"),
+			pool:Acquire("Line"),
+		}
+		draw.boxLines = lines
+	end
+	local top, bot, lft, rgt = lines[1], lines[2], lines[3], lines[4]
 	local tl = Vector2.new(x1, y1)
 	local tr = Vector2.new(x2, y1)
 	local bl = Vector2.new(x1, y2)
 	local br = Vector2.new(x2, y2)
-	setSlotLine(top, x1, y1, tl, x2, y1, tr, color)
-
-	local bot = acquireBucketSlot(lineBucket)
+	if top then setSlotLine(top, x1, y1, tl, x2, y1, tr, color) end
 	if bot then setSlotLine(bot, x1, y2, bl, x2, y2, br, color) end
-
-	local lft = acquireBucketSlot(lineBucket)
 	if lft then setSlotLine(lft, x1, y1, tl, x1, y2, bl, color) end
-
-	local rgt = acquireBucketSlot(lineBucket)
 	if rgt then setSlotLine(rgt, x2, y1, tr, x2, y2, br, color) end
 end
 
-function SIXSEVENESP:_draw3DBoxFast(cxArr, cyArr, valid, color)
-	local lineBucket = self._pool.Line
+function SIXSEVENESP:_draw3DBoxFast(draw, cxArr, cyArr, valid, color)
+	local pool  = self._pool
+	local lines = draw.box3DLines
+	if not lines then
+		lines = {}
+		draw.box3DLines = lines
+	end
 	local cVec = scratchCornerV
 	for i = 1, 8 do
 		cVec[i] = false
+	end
+
+	local used = 0
+	local function pushEdge(iA, iB)
+		used = used + 1
+		local slot = lines[used]
+		if not slot then
+			slot = pool:Acquire("Line")
+			if not slot then
+				used = used - 1
+				return
+			end
+			lines[used] = slot
+		end
+		setSlotLineCached(slot, cxArr[iA], cyArr[iA], cVec, iA, cxArr[iB], cyArr[iB], iB, color)
 	end
 
 	for i = 1, 4 do
@@ -1373,38 +1538,21 @@ function SIXSEVENESP:_draw3DBoxFast(cxArr, cyArr, valid, color)
 		local iBackNext = iNext + 4
 
 		if valid[i] and valid[iNext] then
-			local l1 = acquireBucketSlot(lineBucket)
-			if l1 then
-				local v1 = cVec[i]
-				if not v1 then v1 = Vector2.new(cxArr[i], cyArr[i]); cVec[i] = v1 end
-				local v2 = cVec[iNext]
-				if not v2 then v2 = Vector2.new(cxArr[iNext], cyArr[iNext]); cVec[iNext] = v2 end
-				setSlotLine(l1, cxArr[i], cyArr[i], v1, cxArr[iNext], cyArr[iNext], v2, color)
-			end
+			pushEdge(i, iNext)
 		end
-
 		if valid[i] and valid[iBack] then
-			local l2 = acquireBucketSlot(lineBucket)
-			if l2 then
-				local v1 = cVec[i]
-				if not v1 then v1 = Vector2.new(cxArr[i], cyArr[i]); cVec[i] = v1 end
-				local v2 = cVec[iBack]
-				if not v2 then v2 = Vector2.new(cxArr[iBack], cyArr[iBack]); cVec[iBack] = v2 end
-				setSlotLine(l2, cxArr[i], cyArr[i], v1, cxArr[iBack], cyArr[iBack], v2, color)
-			end
+			pushEdge(i, iBack)
 		end
-
 		if valid[iBack] and valid[iBackNext] then
-			local l3 = acquireBucketSlot(lineBucket)
-			if l3 then
-				local v1 = cVec[iBack]
-				if not v1 then v1 = Vector2.new(cxArr[iBack], cyArr[iBack]); cVec[iBack] = v1 end
-				local v2 = cVec[iBackNext]
-				if not v2 then v2 = Vector2.new(cxArr[iBackNext], cyArr[iBackNext]); cVec[iBackNext] = v2 end
-				setSlotLine(l3, cxArr[iBack], cyArr[iBack], v1, cxArr[iBackNext], cyArr[iBackNext], v2, color)
-			end
+			pushEdge(iBack, iBackNext)
 		end
 	end
+
+	local prevUsed = draw.box3DUsed
+	for i = used + 1, prevUsed do
+		hideSlot(lines[i])
+	end
+	draw.box3DUsed = used
 end
 
 function SIXSEVENESP:_resolveTracerOriginFrame(tracerOrigin)
@@ -1412,13 +1560,15 @@ function SIXSEVENESP:_resolveTracerOriginFrame(tracerOrigin)
 		local v = self._cachedTracerBottom
 		return v.X, v.Y, v
 	elseif tracerOrigin == "Center" then
-		return halfWX // 1, halfHY // 1, nil
+		local v = self._cachedTracerCenter
+		return v.X, v.Y, v
 	elseif tracerOrigin == "Mouse" then
 		local m = UserInputService:GetMouseLocation()
 		local mx, my = m.X // 1, m.Y // 1
 		return mx, my, Vector2.new(mx, my)
 	elseif tracerOrigin == "Top" then
-		return self._cachedTracerTopX, 10, nil
+		local v = self._cachedTracerTop
+		return v.X, v.Y, v
 	elseif type(tracerOrigin) == "function" then
 		local p = tracerOrigin()
 		if p then
@@ -1432,16 +1582,19 @@ function SIXSEVENESP:_resolveTracerOriginFrame(tracerOrigin)
 	return nil, nil, nil
 end
 
-function SIXSEVENESP:_drawTracerFast(hasBox, x1, x2, y2, px, py, pz, ox, oy, oVec, color)
-	if not ox then return end
+function SIXSEVENESP:_drawTracerFast(draw, hasBox, x1, x2, y2, rootPos, ox, oy, oVec, color)
+	if not ox then
+		hideSlot(draw.tracer)
+		return
+	end
 	local tx, ty
 	if hasBox then
 		tx = ((x1 + x2) * 0.5) // 1
 		ty = y2
 	elseif self.Config.TracerOnOffscreen then
-		local sx, sy, _, onScreen = projectScalars(px, py, pz)
+		local sx, sy, _, onScreen = projectVec(rootPos)
 		if not onScreen and self.Config.UseOffscreenPoint then
-			local cx, cy, dirX, dirY = computeScreenDirectionXYZ(px, py, pz)
+			local cx, cy, dirX, dirY = computeScreenDirection(rootPos)
 			if cx then
 				local sxLim = dirX ~= 0 and math.abs(math.max(1, cx) / dirX) or math.huge
 				local syLim = dirY ~= 0 and math.abs(math.max(1, cy) / dirY) or math.huge
@@ -1454,16 +1607,21 @@ function SIXSEVENESP:_drawTracerFast(hasBox, x1, x2, y2, px, py, pz, ox, oy, oVe
 			tx, ty = sx // 1, sy // 1
 		end
 	else
+		hideSlot(draw.tracer)
 		return
 	end
 
-	local slot = acquireBucketSlot(self._pool.Line)
+	local slot = draw.tracer
+	if not slot then
+		slot = self._pool:Acquire("Line")
+		draw.tracer = slot
+	end
 	if slot then
 		setSlotLine(slot, ox, oy, oVec, tx, ty, nil, color)
 	end
 end
 
-function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
+function SIXSEVENESP:_drawSkeletonFast(draw, model, meta, color, frame)
 	local parts   = meta.boneParts
 	local links   = meta.boneLinks
 	local numPart = #parts
@@ -1479,14 +1637,17 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 			numPart             = #parts
 			if numPart > 0 then
 				meta.maxBoneRetries = 4
+				meta.bonePos        = table.create(numPart)
+				meta.boneAlive      = table.create(numPart)
 			end
 		end
-		if numPart == 0 then return end
+		if numPart == 0 then
+			hideSkeleton(draw)
+			return
+		end
 	end
 
-	local boneWX    = meta.boneWX
-	local boneWY    = meta.boneWY
-	local boneWZ    = meta.boneWZ
+	local bonePos   = meta.bonePos
 	local boneAlive = meta.boneAlive
 	local stride    = self._boneStride
 	local refreshW  = meta.boneWorldFrame < 0 or stride <= 1 or ((frame + meta.stagger) % stride == 0)
@@ -1497,11 +1658,8 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 		for i = 1, numPart do
 			local p = parts[i]
 			if p.Parent ~= nil then
-				local pos     = p.Position
-				boneWX[i]     = pos.X
-				boneWY[i]     = pos.Y
-				boneWZ[i]     = pos.Z
-				boneAlive[i]  = true
+				bonePos[i]   = p.Position
+				boneAlive[i] = true
 			else
 				boneAlive[i] = false
 				missingAny   = true
@@ -1518,10 +1676,7 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 			for i = 1, numPart do
 				local p = parts[i]
 				if p.Parent ~= nil then
-					local pos    = p.Position
-					boneWX[i]    = pos.X
-					boneWY[i]    = pos.Y
-					boneWZ[i]    = pos.Z
+					bonePos[i]   = p.Position
 					boneAlive[i] = true
 				else
 					boneAlive[i] = false
@@ -1538,7 +1693,7 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 	for i = 1, numPart do
 		vecArr[i] = false
 		if boneAlive[i] then
-			local sx, sy, depth, onScr = projectScalars(boneWX[i], boneWY[i], boneWZ[i])
+			local sx, sy, depth, onScr = projectVec(bonePos[i])
 			if depth > 0 then
 				sxArr[i] = sx // 1
 				syArr[i] = sy // 1
@@ -1551,35 +1706,58 @@ function SIXSEVENESP:_drawSkeletonFast(model, meta, color, frame)
 		end
 	end
 
-	local lineBucket = self._pool.Line
-	local numLinks   = #links
+	local pool  = self._pool
+	local lines = draw.skelLines
+	if not lines then
+		lines = {}
+		draw.skelLines = lines
+	end
+	local used     = 0
+	local numLinks = #links
 	for i = 1, numLinks, 2 do
 		local a  = links[i]
 		local b  = links[i + 1]
 		local sa = okArr[a]
 		local sb = okArr[b]
 		if sa > 0 and sb > 0 and (sa == 2 or sb == 2) then
-			local slot = acquireBucketSlot(lineBucket)
-			if slot then
-				local va = vecArr[a]
-				if not va then va = Vector2.new(sxArr[a], syArr[a]); vecArr[a] = va end
-				local vb = vecArr[b]
-				if not vb then vb = Vector2.new(sxArr[b], syArr[b]); vecArr[b] = vb end
-				setSlotLine(slot, sxArr[a], syArr[a], va, sxArr[b], syArr[b], vb, color)
+			used = used + 1
+			local slot = lines[used]
+			if not slot then
+				slot = pool:Acquire("Line")
+				if not slot then
+					used = used - 1
+					break
+				end
+				lines[used] = slot
 			end
+			setSlotLineCached(slot, sxArr[a], syArr[a], vecArr, a, sxArr[b], syArr[b], b, color)
 		end
 	end
+
+	local prevUsed = draw.skelUsed
+	for i = used + 1, prevUsed do
+		hideSlot(lines[i])
+	end
+	draw.skelUsed = used
 end
 
-function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, frame, model)
+function SIXSEVENESP:_drawHealthFast(draw, x1, y1, y2, fullColor, emptyColor, meta, frame, model)
 	local healthResolver = self.Config.HealthResolver
 	local hasResolver    = type(healthResolver) == "function"
 	local hum            = meta.hum
 	local hasHum         = hum ~= nil and hum.Parent ~= nil
-	if not hasResolver and not hasHum then return end
+	if not hasResolver and not hasHum then
+		hideSlot(draw.healthBg)
+		hideSlot(draw.healthFill)
+		return
+	end
 
 	local wY = y2 - y1
-	if wY <= 0 then return end
+	if wY <= 0 then
+		hideSlot(draw.healthBg)
+		hideSlot(draw.healthFill)
+		return
+	end
 
 	local stride = self._boneStride
 	local pctInt = meta._healthPctInt
@@ -1602,6 +1780,8 @@ function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, fr
 		end
 		if type(curH) ~= "number" or type(maxH) ~= "number" or maxH <= 0 then
 			meta._healthPctInt = -1
+			hideSlot(draw.healthBg)
+			hideSlot(draw.healthFill)
 			return
 		end
 		local pct = math.clamp(curH / maxH, 0, 1)
@@ -1618,22 +1798,36 @@ function SIXSEVENESP:_drawHealthFast(x1, y1, y2, fullColor, emptyColor, meta, fr
 
 	local xPos = x1 - 5
 	local pool = self._pool
-	local bg   = acquireBucketSlot(pool.HealthBg)
+	local bg   = draw.healthBg
+	if not bg then
+		bg = pool:Acquire("HealthBg")
+		draw.healthBg = bg
+	end
 	if bg then
 		setSlotLine(bg, xPos, y1 - 1, nil, xPos, y2 + 1, nil, nil)
 	end
 
 	if pctInt > 0 then
-		local bar = acquireBucketSlot(pool.HealthFill)
+		local bar = draw.healthFill
+		if not bar then
+			bar = pool:Acquire("HealthFill")
+			draw.healthFill = bar
+		end
 		if bar then
 			local tipY = (y2 - wY * (pctInt * 0.01)) // 1
 			setSlotLine(bar, xPos, tipY, nil, xPos, y2, nil, meta._healthColor or fullColor)
 		end
+	else
+		hideSlot(draw.healthFill)
 	end
 end
 
-function SIXSEVENESP:_drawLabelFast(model, x1, y1, x2, textSize, textColor, distStuds, meta, frame)
-	local slot = acquireBucketSlot(self._pool.Text)
+function SIXSEVENESP:_drawLabelFast(draw, model, x1, y1, x2, textSize, textColor, distStuds, meta, frame)
+	local slot = draw.label
+	if not slot then
+		slot = self._pool:Acquire("Text")
+		draw.label = slot
+	end
 	if not slot then return end
 
 	local cx      = ((x1 + x2) * 0.5) // 1
@@ -1670,7 +1864,7 @@ function SIXSEVENESP:RenderStep(dt)
 	if count == 0 then
 		if self._hadTargets then
 			self._hadTargets = false
-			self._pool:Reset()
+			self:_hideAllDraws()
 		end
 		return
 	end
@@ -1678,9 +1872,7 @@ function SIXSEVENESP:RenderStep(dt)
 
 	local cam = Workspace.CurrentCamera
 	if not cam then
-		self._camPosVec = nil
-		self._pool:BeginFrame()
-		self._pool:EndFrame()
+		self:_hideAllDraws()
 		return
 	end
 
@@ -1715,8 +1907,6 @@ function SIXSEVENESP:RenderStep(dt)
 	local frame = self._frameCount + 1
 	self._frameCount = frame
 
-	self._pool:BeginFrame()
-
 	self._initDoneThisFrame      = 0
 	self._occlusionDoneThisFrame = 0
 
@@ -1739,13 +1929,17 @@ function SIXSEVENESP:RenderStep(dt)
 		self._cachedFocalLen     = halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
 		self._cachedTracerTopX   = (newVpX * 0.5) // 1
 		self._cachedTracerBottom = Vector2.new(self._cachedTracerTopX, (newVpY - 10) // 1)
+		self._cachedTracerCenter = Vector2.new(self._cachedTracerTopX, (newVpY * 0.5) // 1)
+		self._cachedTracerTop    = Vector2.new(self._cachedTracerTopX, 10)
 	end
 
-	camX, camY, camZ, r00, r01, r02, r10, r11, r12, r20, r21, r22 = camCF:GetComponents()
-	vpX, vpY        = newVpX, newVpY
-	halfWX, halfHY  = newVpX * 0.5, newVpY * 0.5
-	focal           = self._cachedFocalLen
-	self._camPosVec = nil
+	camPos         = camCF.Position
+	camRight       = camCF.RightVector
+	camUp          = camCF.UpVector
+	camLook        = camCF.LookVector
+	vpX, vpY       = newVpX, newVpY
+	halfWX, halfHY = newVpX * 0.5, newVpY * 0.5
+	focal          = self._cachedFocalLen
 
 	local cfg     = self.Config
 	local lod     = cfg.LOD
@@ -1796,12 +1990,12 @@ function SIXSEVENESP:RenderStep(dt)
 	local cfgTextSize  = cfg.TextSize
 	local tracerOx, tracerOy, tracerOVec = self:_resolveTracerOriginFrame(cfg.TracerOrigin)
 
-	local maxDistSq          = lod.MaxDistance    * lod.MaxDistance
+	local maxDistSq          = lod.MaxDistance * lod.MaxDistance
 	local offscreenMaxDist   = cfg.OffscreenMaxDistance
 	local offscreenMaxDistSq = (type(offscreenMaxDist) == "number" and offscreenMaxDist > 0)
 		and (offscreenMaxDist * offscreenMaxDist)
 		or maxDistSq
-	local nearDistSq         = lod.NearDistance   * lod.NearDistance
+	local nearDistSq   = lod.NearDistance * lod.NearDistance
 	local mediumDistSq = lod.MediumDistance * lod.MediumDistance
 	local flagsTable   = cfg.Flags
 	local flagsNear    = flagsTable.Near
@@ -1816,11 +2010,15 @@ function SIXSEVENESP:RenderStep(dt)
 
 	for i = 1, count do
 		local model = models[i]
+		local meta  = metas[i]
 		if autoUntrack and (not model or model.Parent == nil) then
 			untrackN = untrackN + 1
 			toUntrack[untrackN] = model
-		elseif not (filterLocal and model == localChar) then
-			local meta = metas[i]
+		elseif filterLocal and model == localChar then
+			if meta and meta.draw then
+				hideTargetDraw(meta.draw)
+			end
+		else
 			if not meta then
 				if self._initDoneThisFrame < maxInit then
 					meta = self:GetMeta(model)
@@ -1831,8 +2029,9 @@ function SIXSEVENESP:RenderStep(dt)
 			end
 
 			if meta then
+				local draw         = meta.draw
 				local refreshWorld = (meta.rootWorldFrame < 0) or worldStride <= 1 or ((frame + meta.stagger) % worldStride == 0)
-				local root = meta.root
+				local root         = meta.root
 				if not root or (refreshWorld and root.Parent == nil) then
 					local allowDeep = (frame - meta.noFallbackRootAt) >= 60
 					root = resolveCharacterRoot(model, allowDeep)
@@ -1844,105 +2043,136 @@ function SIXSEVENESP:RenderStep(dt)
 					refreshWorld        = true
 				end
 
-				if root then
-					if not canDrawFn or canDrawFn(model) ~= false then
-						local rootCF = meta.rootCF
-						if refreshWorld or not rootCF then
-							rootCF = root.CFrame
-							local rx, ry, rz, _, ux, _, _, uy, _, _, uz = rootCF:GetComponents()
-							meta.rootCF         = rootCF
-							meta.px, meta.py, meta.pz = rx, ry, rz
-							meta.ux, meta.uy, meta.uz = ux, uy, uz
-							meta.rootWorldFrame = frame
-							updateUnionOBB(meta, model, rootCF, playerCache)
+				local rendered = false
+				if root and (not canDrawFn or canDrawFn(model) ~= false) then
+					local rootCF = meta.rootCF
+					if refreshWorld or not rootCF then
+						rootCF         = root.CFrame
+						meta.rootCF    = rootCF
+						meta.rootPos   = rootCF.Position
+						meta.rootRight = rootCF.RightVector
+						meta.rootUp    = rootCF.UpVector
+						meta.rootLook  = rootCF.LookVector
+						meta.rootWorldFrame = frame
+						updateUnionOBB(meta, model, meta.rootPos, meta.rootRight, meta.rootUp, meta.rootLook, playerCache)
+					end
+
+					local rootPos = meta.rootPos
+					local delta   = rootPos - camPos
+					local distSq  = vector.dot(delta, delta)
+
+					if distSq <= maxDistSq then
+						local flags
+						if distSq <= nearDistSq then
+							flags = flagsNear
+						elseif distSq <= mediumDistSq then
+							flags = flagsMed
+						else
+							flags = flagsFar
 						end
 
-						local px, py, pz = meta.px, meta.py, meta.pz
-						local dx         = px - camX
-						local dy         = py - camY
-						local dz         = pz - camZ
-						local distSq     = dx * dx + dy * dy + dz * dz
+						if flags.Health and (not meta.hum or meta.hum.Parent == nil) then
+							if frame - meta.humCheckFrame >= 45 then
+								meta.humCheckFrame = frame
+								meta.hum           = model:FindFirstChildOfClass("Humanoid")
+							end
+						end
 
-						if distSq <= maxDistSq then
-							local flags
-							if distSq <= nearDistSq then
-								flags = flagsNear
-							elseif distSq <= mediumDistSq then
-								flags = flagsMed
+						local _, _, rootDepth, rootOnScreen = projectVec(rootPos)
+						local potentiallyOnScreen = (rootOnScreen and rootDepth > 0) or flags.Box3D or meta.hasResizedLimb
+
+						local obstructed = false
+						if potentiallyOnScreen then
+							obstructed = self:IsObstructedThrottled(delta, distSq, model, localChar, meta, frame)
+						end
+
+						local allowOffscreen = useOffscreen and distSq <= offscreenMaxDistSq
+						if not obstructed and (potentiallyOnScreen or allowOffscreen or (flags.Tracer and offTracer)) then
+							rendered     = true
+							draw.visible = true
+
+							local drew2DBox = false
+							local drew3DBox = false
+							local hasBox, bx1, by1, bx2, by2
+
+							if meta.hasResizedLimb then
+								local any3D
+								hasBox, bx1, by1, bx2, by2, any3D = projectOBBCorners(
+									rootPos, meta.rootRight, meta.rootUp, meta.rootLook,
+									meta.boxOffX, meta.boxOffY, meta.boxOffZ,
+									meta.boxSizeX, meta.boxSizeY, meta.boxSizeZ
+								)
+								if flags.Box and hasBox then
+									self:_draw2DBoxFast(draw, bx1, by1, bx2, by2, cfgColor)
+									drew2DBox = true
+								end
+								if flags.Box3D and any3D then
+									self:_draw3DBoxFast(draw, scratchCornerX, scratchCornerY, scratchValid, cfgBox3DCol)
+									drew3DBox = true
+								end
 							else
-								flags = flagsFar
-							end
-
-							if flags.Health and (not meta.hum or meta.hum.Parent == nil) then
-								if frame - meta.humCheckFrame >= 45 then
-									meta.humCheckFrame = frame
-									meta.hum           = model:FindFirstChildOfClass("Humanoid")
+								local bboxSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
+								hasBox, bx1, by1, bx2, by2 = compute2DBoxBounds(bboxSize, rootPos, meta.rootUp, rootDepth, rootOnScreen)
+								if flags.Box and hasBox then
+									self:_draw2DBoxFast(draw, bx1, by1, bx2, by2, cfgColor)
+									drew2DBox = true
+								end
+								if flags.Box3D then
+									local cxArr, cyArr, valid = compute3DBoxScalarCorners(rootPos, meta.rootRight, meta.rootUp, meta.rootLook, bboxSize)
+									if cxArr then
+										self:_draw3DBoxFast(draw, cxArr, cyArr, valid, cfgBox3DCol)
+										drew3DBox = true
+									end
 								end
 							end
 
-							local _, _, rootDepth, rootOnScreen = projectScalars(px, py, pz)
-							local potentiallyOnScreen = (rootOnScreen and rootDepth > 0) or flags.Box3D or meta.hasResizedLimb
+							if not drew2DBox then hide2DBox(draw) end
+							if not drew3DBox then hide3DBox(draw) end
 
-							local obstructed = false
-							if potentiallyOnScreen then
-								obstructed = self:IsObstructedThrottled(px, py, pz, model, localChar, meta, frame)
+							if flags.Tracer then
+								self:_drawTracerFast(draw, hasBox, bx1, bx2, by2, rootPos, tracerOx, tracerOy, tracerOVec, cfgColor)
+							else
+								hideSlot(draw.tracer)
 							end
 
-							local allowOffscreen = useOffscreen and distSq <= offscreenMaxDistSq
-							if not obstructed and (potentiallyOnScreen or allowOffscreen or (flags.Tracer and offTracer)) then
-								local hasBox, bx1, by1, bx2, by2
-								if meta.hasResizedLimb then
-									local any3D
-									hasBox, bx1, by1, bx2, by2, any3D = projectOBBCorners(
-										rootCF,
-										meta.boxOffX, meta.boxOffY, meta.boxOffZ,
-										meta.boxSizeX, meta.boxSizeY, meta.boxSizeZ
-									)
-									if flags.Box and hasBox then
-										self:_draw2DBoxFast(bx1, by1, bx2, by2, cfgColor)
-									end
-									if flags.Box3D and any3D then
-										self:_draw3DBoxFast(scratchCornerX, scratchCornerY, scratchValid, cfgBox3DCol)
-									end
+							if not hasBox then
+								hideSkeleton(draw)
+								hideSlot(draw.healthBg)
+								hideSlot(draw.healthFill)
+								hideSlot(draw.label)
+								if allowOffscreen then
+									self:_drawOffscreenArrowFast(draw, rootPos, cfgColor)
 								else
-									local bboxSize = meta.staticBBoxSize or DEFAULT_RIG_BBOX_SIZE
-									hasBox, bx1, by1, bx2, by2 = compute2DBoxBounds(bboxSize, px, py, pz, meta.ux, meta.uy, meta.uz, rootDepth, rootOnScreen)
-									if flags.Box and hasBox then
-										self:_draw2DBoxFast(bx1, by1, bx2, by2, cfgColor)
-									end
-									if flags.Box3D then
-										local cxArr, cyArr, valid = compute3DBoxScalarCorners(rootCF, bboxSize)
-										if cxArr then
-											self:_draw3DBoxFast(cxArr, cyArr, valid, cfgBox3DCol)
-										end
-									end
+									hideArrow(draw)
 								end
-
-								if flags.Tracer then
-									self:_drawTracerFast(hasBox, bx1, bx2, by2, px, py, pz, tracerOx, tracerOy, tracerOVec, cfgColor)
-								end
-
-								if not hasBox then
-									if allowOffscreen then
-										self:_drawOffscreenArrowFast(px, py, pz, cfgColor)
-									end
+							else
+								hideArrow(draw)
+								if flags.Skeleton then
+									self:_drawSkeletonFast(draw, model, meta, cfgSkelCol, frame)
 								else
-									if flags.Skeleton then
-										self:_drawSkeletonFast(model, meta, cfgSkelCol, frame)
-									end
+									hideSkeleton(draw)
+								end
 
-									if flags.Health then
-										self:_drawHealthFast(bx1, by1, by2, cfgHealthCol, cfgEmptyCol, meta, frame, model)
-									end
+								if flags.Health then
+									self:_drawHealthFast(draw, bx1, by1, by2, cfgHealthCol, cfgEmptyCol, meta, frame, model)
+								else
+									hideSlot(draw.healthBg)
+									hideSlot(draw.healthFill)
+								end
 
-									if flags.Label then
-										local distStuds = showDist and ((math.sqrt(distSq) + 0.5) // 1) or nil
-										self:_drawLabelFast(model, bx1, by1, bx2, cfgTextSize, cfgTextCol, distStuds, meta, frame)
-									end
+								if flags.Label then
+									local distStuds = showDist and ((math.sqrt(distSq) + 0.5) // 1) or nil
+									self:_drawLabelFast(draw, model, bx1, by1, bx2, cfgTextSize, cfgTextCol, distStuds, meta, frame)
+								else
+									hideSlot(draw.label)
 								end
 							end
 						end
 					end
+				end
+
+				if not rendered then
+					hideTargetDraw(draw)
 				end
 			end
 		end
@@ -1954,9 +2184,6 @@ function SIXSEVENESP:RenderStep(dt)
 		end
 		table.clear(toUntrack)
 	end
-
-	self._camPosVec = nil
-	self._pool:EndFrame()
 end
 
 function SIXSEVENESP:Start()
@@ -1975,7 +2202,7 @@ end
 
 function SIXSEVENESP:Stop()
 	if not self._running then
-		self._pool:Reset()
+		self:_hideAllDraws()
 		return
 	end
 	self._running = false
@@ -1985,7 +2212,7 @@ function SIXSEVENESP:Stop()
 		end
 	end
 	table.clear(self._connections)
-	self._pool:Reset()
+	self:_hideAllDraws()
 end
 
 function SIXSEVENESP:Destroy()
@@ -1994,6 +2221,18 @@ function SIXSEVENESP:Destroy()
 	self._destroyed = true
 	self:ClearCharacters()
 	self._pool:Destroy()
+end
+
+-- Connections / Init
+if not localPlayer then
+	local conn
+	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end)
 end
 
 return setmetatable(SIXSEVENESP, {
