@@ -1,26 +1,15 @@
 local cloneref = type(cloneref) == "function" and cloneref or function(obj) return obj end
 
+-- Services
 local Players   = cloneref(game:GetService("Players"))
 local Workspace = cloneref(game:GetService("Workspace"))
 local Terrain   = Workspace.Terrain
 
+-- Constants / Config
 local MAX_PENDING_NPC_WATCHES = 128
 local LIMB_REFRESH_SYNC_CAP   = 24
 local DESC_SCAN_SLICE         = 250
-
-local localPlayer = Players.LocalPlayer
-if not localPlayer then
-	local conn
-	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
-		localPlayer = Players.LocalPlayer
-		if localPlayer and conn then
-			conn:Disconnect()
-			conn = nil
-		end
-	end)
-end
-
-local DEAD_STATE = Enum.HumanoidStateType.Dead
+local DEAD_STATE              = Enum.HumanoidStateType.Dead
 
 local ROOT_PART_NAMES = {
 	"HumanoidRootPart",
@@ -29,6 +18,45 @@ local ROOT_PART_NAMES = {
 	"Torso",
 	"Head",
 }
+
+local NON_CONTAINER_CLASSES = {
+	Part            = true,
+	MeshPart        = true,
+	WedgePart       = true,
+	CornerWedgePart = true,
+	TrussPart       = true,
+	UnionOperation  = true,
+	Seat            = true,
+	VehicleSeat     = true,
+	SpawnLocation   = true,
+	Decal           = true,
+	Texture         = true,
+	Attachment      = true,
+	Motor6D         = true,
+	Weld            = true,
+	WeldConstraint  = true,
+	Sound           = true,
+	ParticleEmitter = true,
+	PointLight      = true,
+	SpotLight       = true,
+	SurfaceLight    = true,
+	Script          = true,
+	LocalScript     = true,
+	ModuleScript    = true,
+	NumberValue     = true,
+	StringValue     = true,
+	BoolValue       = true,
+	ObjectValue     = true,
+	IntValue        = true,
+	SpecialMesh     = true,
+	SurfaceGui      = true,
+	BillboardGui    = true,
+	Beam            = true,
+	Trail           = true,
+}
+
+-- State
+local localPlayer = Players.LocalPlayer
 
 local function isLiveInstance(inst)
 	if typeof(inst) ~= "Instance" then return false end
@@ -73,13 +101,12 @@ function ConnectionManager.new()
 	return setmetatable({ _conns = {} }, ConnectionManager)
 end
 
-function ConnectionManager:Connect(signal, fn, label)
-	if not signal or not fn then return nil end
-	local conn  = signal:Connect(fn)
+function ConnectionManager:Track(conn, label)
+	if not conn then return nil end
 	local conns = self._conns
 	if label ~= nil then
 		local prev = conns[label]
-		if prev and prev.Connected then
+		if prev and prev ~= conn and prev.Connected then
 			prev:Disconnect()
 		end
 		conns[label] = conn
@@ -87,6 +114,11 @@ function ConnectionManager:Connect(signal, fn, label)
 		conns[conn] = conn
 	end
 	return conn
+end
+
+function ConnectionManager:Connect(signal, fn, label)
+	if not signal or not fn then return nil end
+	return self:Track(signal:Connect(fn), label)
 end
 
 function ConnectionManager:Disconnect(label)
@@ -132,7 +164,7 @@ local DEFAULTS = {
 	ON_TARGET_REVIVED      = nil,
 
 	NPC_SPAWN_WAIT_TIMEOUT = 5,
-	WARN_ON_CALLBACK_ERROR = true,
+	WARN_ON_CALLBACK_ERROR = false,
 	ON_CALLBACK_ERROR      = nil,
 	REQUIRE_ANCHOR         = true,
 
@@ -165,10 +197,10 @@ local function normalizeDirectoryPath(path)
 	path = string.gsub(path, "^game:GetService%(%s*['\"]([^'\"]+)['\"]%s*%)", "%1")
 	path = string.gsub(path, "^game%.", "")
 
-	if path:sub(1, 9):lower() == "workspace" then
-		local nextChar = path:sub(10, 10)
+	if string.lower(string.sub(path, 1, 9)) == "workspace" then
+		local nextChar = string.sub(path, 10, 10)
 		if nextChar == "" or nextChar == "." or nextChar == ":" or nextChar == "[" then
-			path = "Workspace" .. path:sub(10)
+			path = "Workspace" .. string.sub(path, 10)
 		end
 	end
 
@@ -251,7 +283,7 @@ local function compilePlayerList(list)
 			byId[entry] = true
 		elseif t == "string" then
 			byName[entry] = true
-		elseif typeof(entry) == "Instance" and entry:IsA("Player") then
+		elseif typeof(entry) == "Instance" and entry.ClassName == "Player" then
 			byInst[entry] = true
 		end
 	end
@@ -265,7 +297,7 @@ local function compileTeamList(list)
 		local entry = list[i]
 		if type(entry) == "string" then
 			byName[entry] = true
-		elseif typeof(entry) == "Instance" and entry:IsA("Team") then
+		elseif typeof(entry) == "Instance" and entry.ClassName == "Team" then
 			byInst[entry] = true
 		end
 	end
@@ -298,8 +330,8 @@ local function parseLimbPath(targetLimb)
 	local segs     = {}
 	local stepKeys = {}
 	local intKeys  = {}
-	for seg in targetLimb:gmatch("[^%.]+") do
-		local t = seg:match("^%s*(.-)%s*$")
+	for seg in string.gmatch(targetLimb, "[^%.]+") do
+		local t = string.match(seg, "^%s*(.-)%s*$")
 		if t ~= "" then
 			local idx = #segs + 1
 			segs[idx]     = t
@@ -320,7 +352,7 @@ local function splitNormalizedRoot(path)
 	if #parts == 0 then return nil, nil, true end
 
 	local rawHead = parts[1]
-	local head    = rawHead:lower()
+	local head    = string.lower(rawHead)
 	local root
 
 	if head == "game" then
@@ -437,7 +469,7 @@ end
 function TargetEntry:GetAnchor()
 	if self._destroyed then return nil end
 	local anchor = self._anchor
-	if anchor and anchor.Parent ~= nil and anchor:IsDescendantOf(self.model) then
+	if anchor and anchor.Parent ~= nil and (anchor.Parent == self.model or anchor:IsDescendantOf(self.model)) then
 		return anchor
 	end
 	return nil
@@ -517,7 +549,7 @@ function TargetEntry:_bindForceField()
 	if model:FindFirstChildWhichIsA("ForceField") then
 		local children = model:GetChildren()
 		for i = 1, #children do
-			if children[i]:IsA("ForceField") then
+			if children[i].ClassName == "ForceField" then
 				count = count + 1
 			end
 		end
@@ -525,7 +557,7 @@ function TargetEntry:_bindForceField()
 	self._ffCount = count
 
 	self._ffAddConn = model.ChildAdded:Connect(function(child)
-		if self._destroyed or not child:IsA("ForceField") then return end
+		if self._destroyed or child.ClassName ~= "ForceField" then return end
 		local wasBlocked = self:IsBlocked()
 		self._ffCount = self._ffCount + 1
 		if not wasBlocked and self:IsBlocked() then
@@ -534,7 +566,7 @@ function TargetEntry:_bindForceField()
 	end)
 
 	self._ffRemConn = model.ChildRemoved:Connect(function(child)
-		if self._destroyed or not child:IsA("ForceField") then return end
+		if self._destroyed or child.ClassName ~= "ForceField" then return end
 		local wasBlocked = self:IsBlocked()
 		self._ffCount = math.max(0, self._ffCount - 1)
 		if wasBlocked and not self:IsBlocked() then
@@ -675,7 +707,7 @@ function TargetEntry:RefreshGuard(notifyOnDiff)
 				self:_connectDeathSignal(humanoid)
 			elseif settings.NPC_REQUIRE_HUMANOID ~= false or self.player ~= nil then
 				self._humWaitConn = model.ChildAdded:Connect(function(child)
-					if not self._destroyed and child:IsA("Humanoid") then
+					if not self._destroyed and child.ClassName == "Humanoid" then
 						self._humWaitConn = disconnectConn(self._humWaitConn)
 						self:_connectDeathSignal(child)
 						if self._died ~= wasDead then
@@ -722,7 +754,7 @@ function TargetEntry:_refreshStream()
 
 	if self._manager._settings.REQUIRE_ANCHOR ~= false then
 		local currentAnchor = self._anchor
-		if currentAnchor and currentAnchor.Parent ~= nil and currentAnchor:IsDescendantOf(model) then
+		if currentAnchor and currentAnchor.Parent ~= nil and (currentAnchor.Parent == model or currentAnchor:IsDescendantOf(model)) then
 			self:_disconnectWaitSignals()
 			self:_setReady(true)
 			return
@@ -1153,7 +1185,7 @@ function Manager:_fireCallback(name, cb, ...)
 	local ok, err = pcall(cb, ...)
 	if not ok then
 		if self._settings.WARN_ON_CALLBACK_ERROR then
-			warn(("[Manager] Error in %s callback: %s"):format(name, tostring(err)))
+			warn(string.format("[Manager] Error in %s callback: %s", name, tostring(err)))
 		end
 		local errCb = self._settings.ON_CALLBACK_ERROR
 		if type(errCb) == "function" then
@@ -1252,6 +1284,7 @@ function Manager.new(userSettings)
 		_compiledTeamBlacklist   = nil,
 
 		_playerTable        = {},
+		_playerRescanTimer  = nil,
 		_customPlayerChars  = {},
 		_customCharToPlayer = {},
 		_npcSet             = {},
@@ -1445,7 +1478,7 @@ function Manager:GetLocalAnchor()
 		return nil
 	end
 	local cached = self._localAnchor
-	if self._localAnchorChar == char and cached and cached.Parent ~= nil and cached:IsDescendantOf(char) then
+	if self._localAnchorChar == char and cached and cached.Parent ~= nil and (cached.Parent == char or cached:IsDescendantOf(char)) then
 		return cached
 	end
 	local anchor = resolveCharacterRoot(char)
@@ -1598,6 +1631,10 @@ function Manager:_isIgnoredNPCAncestry(model, rootDir)
 		if self._npcSet[parent] or self._customCharToPlayer[parent] then
 			return true
 		end
+		local cn = parent.ClassName
+		if NON_CONTAINER_CLASSES[cn] or cn == "Tool" or cn == "Accessory" or cn == "Hat" then
+			return true
+		end
 		if parent:IsA("Tool") or parent:IsA("Accoutrement") or parent:IsA("BasePart") then
 			return true
 		end
@@ -1672,7 +1709,7 @@ function Manager:_watchForHumanoid(model, dir)
 	end
 
 	self._pendingWatchConns[model] = model.ChildAdded:Connect(function(child)
-		if not child:IsA("Humanoid") then return end
+		if child.ClassName ~= "Humanoid" then return end
 		local savedDir = self._pendingWatchDirs[model] or dir
 		self:_cancelPendingNPCWatch(model)
 		if self._running and self._npcConnsStarted and not self._destroyed
@@ -1955,7 +1992,10 @@ function Manager:_activateDirectory(dir, useDescendants)
 					for i = 1, #children do
 						local child = children[i]
 						if child ~= Terrain and child ~= cam and child ~= localCh then
-							if child:IsA("Model") then
+							local cn = child.ClassName
+							if NON_CONTAINER_CLASSES[cn] then
+								budget = budget + 1
+							elseif cn == "Model" or child:IsA("Model") then
 								if not self._npcSet[child] and not self._customCharToPlayer[child] then
 									local hum = child:FindFirstChildOfClass("Humanoid")
 									if hum then
@@ -1984,6 +2024,10 @@ function Manager:_activateDirectory(dir, useDescendants)
 										budget     = budget + 1
 									end
 								end
+							elseif cn == "Folder" then
+								top        = top + 1
+								stack[top] = child
+								budget     = budget + 1
 							elseif not child:IsA("BasePart")
 								and not child:IsA("Tool")
 								and not child:IsA("Accoutrement") then
@@ -2301,6 +2345,16 @@ function Manager:_rescanCustomPlayers()
 	end
 end
 
+function Manager:_createPlayerSlot(player, isCustom)
+	local initChar = isCustom and self._customPlayerChars[player] or player.Character
+	if initChar and not isLiveInstance(initChar) then
+		initChar = nil
+	end
+	local slot = PlayerSlot.new(self, player, initChar)
+	self._playerTable[player] = slot
+	return slot
+end
+
 function Manager:_rescanPlayers()
 	if self._destroyed or not self._running or not self._playerConnsStarted then return false end
 
@@ -2315,10 +2369,7 @@ function Manager:_rescanPlayers()
 		if p ~= lp and isLiveInstance(p) then
 			local pd = self._playerTable[p]
 			if not pd then
-				local initChar = isCustom and self._customPlayerChars[p] or p.Character
-				if initChar and not isLiveInstance(initChar) then initChar = nil end
-				pd = PlayerSlot.new(self, p, initChar)
-				self._playerTable[p] = pd
+				self:_createPlayerSlot(p, isCustom)
 				changed = true
 			else
 				local wasTracked = pd._entry ~= nil and pd._entry._tracked == true
@@ -2350,10 +2401,7 @@ function Manager:_startPlayerTracking()
 	self._connections:Connect(Players.PlayerAdded, function(p)
 		if self._destroyed or not self._running or not self._playerConnsStarted then return end
 		if p ~= localPlayer and not self._playerTable[p] then
-			local isCustom = self._settings.CUSTOM_CHARACTER_SYSTEM
-			local initChar = isCustom and self._customPlayerChars[p] or p.Character
-			if initChar and not isLiveInstance(initChar) then initChar = nil end
-			self._playerTable[p] = PlayerSlot.new(self, p, initChar)
+			self:_createPlayerSlot(p, self._settings.CUSTOM_CHARACTER_SYSTEM)
 		end
 	end, "PlayerAdded")
 
@@ -2376,9 +2424,7 @@ function Manager:_startPlayerTracking()
 		if not self._running or self._destroyed or not self._playerConnsStarted then return end
 		local p = snapshot[i]
 		if p ~= lp and not self._playerTable[p] and isLiveInstance(p) then
-			local initChar = isCustom and self._customPlayerChars[p] or p.Character
-			if initChar and not isLiveInstance(initChar) then initChar = nil end
-			self._playerTable[p] = PlayerSlot.new(self, p, initChar)
+			self:_createPlayerSlot(p, isCustom)
 		end
 	end
 
@@ -2386,7 +2432,8 @@ function Manager:_startPlayerTracking()
 		self:_applyStoredCustomCharacters()
 	end
 
-	task.delay(2, function()
+	self._playerRescanTimer = task.delay(2, function()
+		self._playerRescanTimer = nil
 		if not self._destroyed and self._running and self._playerConnsStarted
 			and self._playerGeneration == pgen then
 			self:_rescanPlayers()
@@ -2419,6 +2466,14 @@ function Manager:_stopPlayerTracking()
 	if not self._playerConnsStarted then return end
 	self._playerConnsStarted = false
 	self._playerGeneration   = self._playerGeneration + 1
+
+	local rescanTimer = self._playerRescanTimer
+	if rescanTimer then
+		self._playerRescanTimer = nil
+		if rescanTimer ~= coroutine.running() then
+			pcall(task.cancel, rescanTimer)
+		end
+	end
 
 	if self._connections then
 		self._connections:Disconnect("PlayerAdded")
@@ -2827,10 +2882,22 @@ setmetatable(Manager, {
 	end,
 })
 
+-- Connections / Init
+if not localPlayer then
+	local conn
+	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+		localPlayer = Players.LocalPlayer
+		if localPlayer and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end)
+end
+
 return {
 	Manager                = Manager,
 	ConnectionManager      = ConnectionManager,
-	normalizeDirectoryPath = normalizeDirectoryPath,
-	resolveCharacterRoot   = resolveCharacterRoot,
-	isLiveInstance         = isLiveInstance,
+	NormalizeDirectoryPath = normalizeDirectoryPath,
+	ResolveCharacterRoot   = resolveCharacterRoot,
+	IsLiveInstance         = isLiveInstance,
 }
