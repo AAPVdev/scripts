@@ -581,6 +581,7 @@ local function newTargetDraw()
 		healthBg     = nil,
 		healthFill   = nil,
 		label        = nil,
+		distLabel    = nil,
 		arrowOutline = nil,
 		arrowFill    = nil,
 		arrowLines   = nil,
@@ -648,6 +649,7 @@ local function hideTargetDraw(draw)
 	hideSlot(draw.healthBg)
 	hideSlot(draw.healthFill)
 	hideSlot(draw.label)
+	hideSlot(draw.distLabel)
 	hideArrow(draw)
 	hideSkeleton(draw)
 end
@@ -675,6 +677,7 @@ local function releaseTargetDraw(pool, draw)
 	if draw.healthBg then pool:Release("HealthBg", draw.healthBg); draw.healthBg = nil end
 	if draw.healthFill then pool:Release("HealthFill", draw.healthFill); draw.healthFill = nil end
 	if draw.label then pool:Release("Text", draw.label); draw.label = nil end
+	if draw.distLabel then pool:Release("Text", draw.distLabel); draw.distLabel = nil end
 	if draw.arrowOutline then pool:Release("ArrowOutline", draw.arrowOutline); draw.arrowOutline = nil end
 	if draw.arrowFill then pool:Release("Triangle", draw.arrowFill); draw.arrowFill = nil end
 	if draw.arrowLines then
@@ -1124,9 +1127,8 @@ function SIXSEVENESP:GetMeta(model)
 		_baseLabel        = nil,
 		_labelFrame       = -1000,
 		_labelEpoch       = 0,
-		_fmtLabel         = nil,
-		_fmtBase          = nil,
 		_fmtDist          = -1,
+		_fmtDistStr       = nil,
 	}
 
 	self._meta[model] = meta
@@ -1822,7 +1824,7 @@ function SIXSEVENESP:_drawHealthFast(draw, x1, y1, y2, fullColor, emptyColor, me
 	end
 end
 
-function SIXSEVENESP:_drawLabelFast(draw, model, x1, y1, x2, textSize, textColor, distStuds, meta, frame)
+function SIXSEVENESP:_drawLabelFast(draw, model, x1, y1, x2, textSize, textColor, meta, frame)
 	local slot = draw.label
 	if not slot then
 		slot = self._pool:Acquire("Text")
@@ -1842,21 +1844,26 @@ function SIXSEVENESP:_drawLabelFast(draw, model, x1, y1, x2, textSize, textColor
 		meta._labelEpoch = self._labelEpoch
 	end
 
-	local finalLabel
-	if distStuds ~= nil then
-		if meta._fmtBase == baseLabel and meta._fmtDist == distStuds and meta._fmtLabel then
-			finalLabel = meta._fmtLabel
-		else
-			finalLabel     = string.format("%s [%dst]", baseLabel, distStuds)
-			meta._fmtBase  = baseLabel
-			meta._fmtDist  = distStuds
-			meta._fmtLabel = finalLabel
-		end
-	else
-		finalLabel = baseLabel
+	setSlotText(slot, baseLabel, cx, anchorY, textSize, textColor)
+end
+
+function SIXSEVENESP:_drawDistanceFast(draw, x1, y2, x2, textSize, textColor, distStuds, meta)
+	local slot = draw.distLabel
+	if not slot then
+		slot = self._pool:Acquire("Text")
+		draw.distLabel = slot
+	end
+	if not slot then return end
+
+	local cx      = ((x1 + x2) * 0.5) // 1
+	local anchorY = (y2 + 3) // 1
+
+	if meta._fmtDist ~= distStuds or not meta._fmtDistStr then
+		meta._fmtDist    = distStuds
+		meta._fmtDistStr = string.format("[%dst]", distStuds)
 	end
 
-	setSlotText(slot, finalLabel, cx, anchorY, textSize, textColor)
+	setSlotText(slot, meta._fmtDistStr, cx, anchorY, textSize, textColor)
 end
 
 function SIXSEVENESP:RenderStep(dt)
@@ -2140,6 +2147,7 @@ function SIXSEVENESP:RenderStep(dt)
 								hideSlot(draw.healthBg)
 								hideSlot(draw.healthFill)
 								hideSlot(draw.label)
+								hideSlot(draw.distLabel)
 								if allowOffscreen then
 									self:_drawOffscreenArrowFast(draw, rootPos, cfgColor)
 								else
@@ -2161,10 +2169,16 @@ function SIXSEVENESP:RenderStep(dt)
 								end
 
 								if flags.Label then
-									local distStuds = showDist and ((math.sqrt(distSq) + 0.5) // 1) or nil
-									self:_drawLabelFast(draw, model, bx1, by1, bx2, cfgTextSize, cfgTextCol, distStuds, meta, frame)
+									self:_drawLabelFast(draw, model, bx1, by1, bx2, cfgTextSize, cfgTextCol, meta, frame)
 								else
 									hideSlot(draw.label)
+								end
+
+								if showDist then
+									local distStuds = (math.sqrt(distSq) + 0.5) // 1
+									self:_drawDistanceFast(draw, bx1, by2, bx2, cfgTextSize, cfgTextCol, distStuds, meta)
+								else
+									hideSlot(draw.distLabel)
 								end
 							end
 						end
