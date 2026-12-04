@@ -11,7 +11,6 @@ local Chams = {}
 
 -- Constants / Config
 local MAX_ACTIVE_HIGHLIGHTS = 31
-local MAX_POOL_SIZE         = 32
 local BUDGET_POLL_INTERVAL  = 0.15
 local BUDGET_MIN_STEP_DT    = 0.08
 local SCREEN_MARGIN_FRAC    = 0.15
@@ -45,7 +44,6 @@ local entryList            = {}
 local entryCount           = 0
 local inBudgetList         = {}
 local inBudgetCount        = 0
-local highlightPool        = {}
 local highlightShadow      = setmetatable({}, { __mode = "ks" })
 local orderCounter         = 0
 local totalWantedCount     = 0
@@ -142,45 +140,24 @@ local function nextOrder()
 	return orderCounter
 end
 
-local function setHighlightParent(hl, parent)
-	hl.Parent = parent
+local function destroyHighlightRaw(hl)
+	hl.Enabled = false
+	hl.Adornee = nil
+	hl.Parent  = nil
+	hl:Destroy()
 end
 
 local function acquireHighlight(character, properties)
 	local container = getHighlightContainer()
-	local highlight = nil
-	while #highlightPool > 0 do
-		local idx = #highlightPool
-		local candidate = highlightPool[idx]
-		highlightPool[idx] = nil
-		if candidate then
-			local okParent = pcall(setHighlightParent, candidate, container)
-			if okParent and candidate.Parent ~= nil then
-				highlight = candidate
-				break
-			end
-			highlightShadow[candidate] = nil
-		end
-	end
+	local highlight = Instance.new("Highlight")
+	highlight.Enabled = false
+	highlight.Adornee = character
 
-	local shadow
-	if not highlight then
-		highlight         = Instance.new("Highlight")
-		highlight.Enabled = false
-		highlight.Parent  = container
-		shadow            = { Enabled = false, Adornee = nil }
-		highlightShadow[highlight] = shadow
-	else
-		shadow = highlightShadow[highlight]
-		if not shadow then
-			shadow = {}
-			highlightShadow[highlight] = shadow
-		end
-		setHighlightPropCached(highlight, shadow, "Enabled", false)
-	end
+	local shadow = { Enabled = false, Adornee = character }
+	highlightShadow[highlight] = shadow
 
-	setHighlightPropCached(highlight, shadow, "Adornee", character)
 	applyMergedProperties(highlight, properties)
+	highlight.Parent = container
 	setHighlightPropCached(highlight, shadow, "Enabled", true)
 
 	activeHighlightCount = activeHighlightCount + 1
@@ -192,21 +169,8 @@ local function releaseHighlight(highlight)
 	if activeHighlightCount > 0 then
 		activeHighlightCount = activeHighlightCount - 1
 	end
-	if #highlightPool < MAX_POOL_SIZE and highlight.Parent ~= nil then
-		local shadow = highlightShadow[highlight]
-		if shadow then
-			setHighlightPropCached(highlight, shadow, "Enabled", false)
-			setHighlightPropCached(highlight, shadow, "Adornee", nil)
-		else
-			highlight.Enabled = false
-			highlight.Adornee = nil
-		end
-		highlight.Parent = nil
-		highlightPool[#highlightPool + 1] = highlight
-	else
-		highlightShadow[highlight] = nil
-		highlight:Destroy()
-	end
+	highlightShadow[highlight] = nil
+	pcall(destroyHighlightRaw, highlight)
 end
 
 local function getBestSource(sources)
@@ -286,7 +250,7 @@ end
 
 local function syncCharacterHighlightInstance(character, data)
 	local best = data.bestSource
-	if not best or not data.inBudget or character.Parent == nil then
+	if not best or not data.inBudget or character.Parent == nil or not character:IsDescendantOf(Workspace) then
 		if data.highlight then
 			releaseHighlight(data.highlight)
 			data.highlight     = nil
@@ -302,7 +266,7 @@ local function syncCharacterHighlightInstance(character, data)
 			if activeHighlightCount > 0 then
 				activeHighlightCount = activeHighlightCount - 1
 			end
-			hl:Destroy()
+			pcall(destroyHighlightRaw, hl)
 			data.highlight = nil
 		end
 		if activeHighlightCount >= MAX_ACTIVE_HIGHLIGHTS then
@@ -542,7 +506,7 @@ function Chams.StepBudget(originPos, force)
 	for i = 1, entryCount do
 		local data      = entryList[i]
 		local character = data.character
-		if data.wanted and character.Parent ~= nil then
+		if data.wanted and character.Parent ~= nil and character:IsDescendantOf(Workspace) then
 			local pos = resolveModelRootPos(character, data)
 			local dSq, tier
 			if pos then
@@ -639,16 +603,13 @@ function Chams.StepBudget(originPos, force)
 end
 
 function Chams.AddHighlight(character, sourceKey, properties, priority, skipWatch, rootHint)
-	if typeof(character) ~= "Instance" or not character:IsA("Model") then
+	if typeof(character) ~= "Instance" or not character:IsA("Model") or character == Workspace then
 		return nil
 	end
 	if type(sourceKey) ~= "string" then
 		return nil
 	end
-	if not character.Parent then
-		return nil
-	end
-	if not skipWatch and not character:IsDescendantOf(Workspace) then
+	if not character.Parent or not character:IsDescendantOf(Workspace) then
 		return nil
 	end
 
@@ -837,14 +798,6 @@ end
 function Chams.Destroy()
 	originProvider = nil
 	Chams.ClearAllHighlights()
-	for i = #highlightPool, 1, -1 do
-		local highlight = highlightPool[i]
-		highlightPool[i] = nil
-		if highlight then
-			highlightShadow[highlight] = nil
-			highlight:Destroy()
-		end
-	end
 end
 
 return Chams
