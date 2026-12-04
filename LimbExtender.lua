@@ -12,7 +12,10 @@ local localPlayer = Players.LocalPlayer
 local limbData = globalEnv.limbExtenderData or {}
 globalEnv.limbExtenderData = limbData
 
-limbData.limbBlocked           = limbData.limbBlocked           or setmetatable({}, { __mode = "ks" })
+limbData.limbBlocked           = limbData.limbBlocked           or {}
+if getmetatable(limbData.limbBlocked) ~= nil then
+	setmetatable(limbData.limbBlocked, nil)
+end
 limbData.ownWatchCallbacks     = limbData.ownWatchCallbacks     or setmetatable({}, { __mode = "ks" })
 limbData._spoofReadKeys        = limbData._spoofReadKeys        or {}
 limbData._spoofWriteKeys       = limbData._spoofWriteKeys       or {}
@@ -22,6 +25,8 @@ limbData._writeNegCount        = limbData._writeNegCount        or 0
 limbData._gameScriptFns        = limbData._gameScriptFns        or {}
 limbData.chamsIdCounter        = limbData.chamsIdCounter        or 0
 limbData._hooksV2Installed     = limbData._hooksV2Installed     or false
+limbData._hooksArmed           = limbData._hooksArmed           or limbData._hooksV2Installed or false
+limbData._hookBackend          = limbData._hookBackend          or nil
 limbData._getPropSigHandler    = nil
 limbData._active               = limbData._active               or false
 
@@ -30,7 +35,11 @@ local function terminateExisting()
 		pcall(limbData.terminate)
 		limbData.terminate = nil
 	end
+	table.clear(limbData.limbBlocked)
 	limbData._active = false
+	if type(limbData._disarmHooks) == "function" then
+		pcall(limbData._disarmHooks)
+	end
 end
 
 local hasLoadstring               = type(loadstring) == "function"
@@ -55,21 +64,6 @@ end
 if hasGetPropSig and not limbData._origGetPropSig then
 	limbData._origGetPropSig = rawGetPropChangedSig
 end
-
-local hasOthHook, othHookFn, othUnhookFn = false, nil, nil
-if type(oth) == "table" then
-	local okH, hFn = pcall(function() return oth.hook end)
-	if okH and type(hFn) == "function" then
-		hasOthHook = true
-		othHookFn  = hFn
-	end
-	local okU, uFn = pcall(function() return oth.unhook end)
-	if okU and type(uFn) == "function" then
-		othUnhookFn = uFn
-	end
-end
-
-local executorName = string.lower(type(identifyexecutor) == "function" and identifyexecutor() or "")
 
 local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity or nil
 local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity or nil
@@ -964,18 +958,101 @@ limbData._writeSpoof = hideStackFn(function(limb, data, clean, value, orig)
 	return true
 end)
 
-if hasCheckcaller and not limbData._hooksV2Installed then
+local lastSweepAt = 0
+local function sweepDeadLimbBlocked()
+	local now = os.clock()
+	if (now - lastSweepAt) < 10 then return end
+	lastSweepAt = now
+	for limb in limbBlocked do
+		if limb.Parent == nil then
+			limbBlocked[limb] = nil
+		end
+	end
+end
+
+local _checkcaller  = checkcaller
+local _type         = type
+local _strByte      = string.byte
+local _strFind      = string.find
+local _strSub       = string.sub
+local _firstByte    = spoofFirstByte
+local MAX_NEG_CACHE = 256
+
+local handleIndexSlow = hideStackFn(function(data, key, tag, rawIdx)
+	if tag == READ_SPECIAL_COM then
+		local readSpoof = limbData._readSpoof
+		if readSpoof then
+			return readSpoof(data, key, tag, rawIdx)
+		end
+		return false, nil
+	end
+	if _type(key) ~= "string" or data._internalWrite or _checkcaller() then
+		return false, nil
+	end
+	if _firstByte[_strByte(key, 1)] then
+		local nulPos = _strFind(key, "\0", 1, true)
+		if nulPos then
+			if nulPos > 1 then
+				local cleanTag = spoofReadKeys[_strSub(key, 1, nulPos - 1)]
+				if cleanTag then
+					if cleanTag ~= READ_SPECIAL_COM then
+						return true, data[cleanTag]
+					end
+					local readSpoof = limbData._readSpoof
+					if readSpoof then
+						return readSpoof(data, key, cleanTag, rawIdx)
+					end
+				end
+			end
+			return false, nil
+		end
+	end
+	if limbData._readNegCount < MAX_NEG_CACHE then
+		spoofReadKeys[key] = false
+		limbData._readNegCount += 1
+	end
+	return false, nil
+end)
+
+local handleNewIndexSlow = hideStackFn(function(self, data, key, value, orig)
+	if data._internalWrite or _checkcaller() then
+		return false
+	end
+	if orig then
+		local writeSpoof = limbData._writeSpoof
+		return writeSpoof ~= nil and writeSpoof(self, data, key, value, orig)
+	end
+	if _type(key) ~= "string" then
+		return false
+	end
+	if _firstByte[_strByte(key, 1)] then
+		local nulPos = _strFind(key, "\0", 1, true)
+		if nulPos then
+			if nulPos > 1 then
+				local clean = _strSub(key, 1, nulPos - 1)
+				local cleanOrig = spoofWriteKeys[clean]
+				if cleanOrig then
+					local writeSpoof = limbData._writeSpoof
+					return writeSpoof ~= nil and writeSpoof(self, data, clean, value, cleanOrig)
+				end
+			end
+			return false
+		end
+	end
+	if limbData._writeNegCount < MAX_NEG_CACHE then
+		spoofWriteKeys[key] = false
+		limbData._writeNegCount += 1
+	end
+	return false
+end)
+
+local NATIVE_HOOK_FACTORY_SRC = [[--!native
+--!optimize 2
+return function(activeLimbBlocked, activeSpoofRead, activeSpoofWrite, checkcallerFn, indexSlow, newIndexSlow, specialComTag)
 	local originalIndex, originalNewIndex
-	local activeLimbBlocked = limbBlocked
-	local activeSpoofRead   = spoofReadKeys
-	local activeSpoofWrite  = spoofWriteKeys
-	local _checkcaller      = checkcaller
-	local _type             = type
-	local _strByte          = string.byte
-	local _strFind          = string.find
-	local _strSub           = string.sub
-	local _firstByte        = spoofFirstByte
-	local MAX_NEG_CACHE     = 256
+	local function setOriginals(oi, oni)
+		originalIndex, originalNewIndex = oi, oni
+	end
 
 	local function rawIndexHook(...)
 		local self = ...
@@ -983,46 +1060,21 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 		if data then
 			local _, key = ...
 			local tag = activeSpoofRead[key]
-			if tag then
-				if not data._internalWrite and not _checkcaller() then
-					if tag ~= READ_SPECIAL_COM then
-						return data[tag]
-					end
-					local readSpoof = limbData._readSpoof
-					if readSpoof then
-						local hit, val = readSpoof(data, key, tag, originalIndex)
+			if tag ~= false then
+				if tag then
+					if not data._internalWrite and not checkcallerFn() then
+						if tag ~= specialComTag then
+							return data[tag]
+						end
+						local hit, val = indexSlow(data, key, tag, originalIndex)
 						if hit then
 							return val
 						end
 					end
-				end
-			elseif tag == nil and _type(key) == "string" then
-				if not data._internalWrite and not _checkcaller() then
-					if _firstByte[_strByte(key, 1)] then
-						local nulPos = _strFind(key, "\0", 1, true)
-						if nulPos then
-							if nulPos > 1 then
-								local cleanTag = activeSpoofRead[_strSub(key, 1, nulPos - 1)]
-								if cleanTag then
-									if cleanTag ~= READ_SPECIAL_COM then
-										return data[cleanTag]
-									end
-									local readSpoof = limbData._readSpoof
-									if readSpoof then
-										local hit, val = readSpoof(data, key, cleanTag, originalIndex)
-										if hit then
-											return val
-										end
-									end
-								end
-							end
-						elseif limbData._readNegCount < MAX_NEG_CACHE then
-							activeSpoofRead[key] = false
-							limbData._readNegCount += 1
-						end
-					elseif limbData._readNegCount < MAX_NEG_CACHE then
-						activeSpoofRead[key] = false
-						limbData._readNegCount += 1
+				else
+					local hit, val = indexSlow(data, key, nil, originalIndex)
+					if hit then
+						return val
 					end
 				end
 			end
@@ -1036,83 +1088,130 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 		if data then
 			local _, key, value = ...
 			local orig = activeSpoofWrite[key]
-			if orig then
-				if not data._internalWrite and not _checkcaller() then
-					local writeSpoof = limbData._writeSpoof
-					if writeSpoof and writeSpoof(self, data, key, value, orig) then
-						return
-					end
-				end
-			elseif orig == nil and _type(key) == "string" then
-				if not data._internalWrite and not _checkcaller() then
-					if _firstByte[_strByte(key, 1)] then
-						local nulPos = _strFind(key, "\0", 1, true)
-						if nulPos then
-							if nulPos > 1 then
-								local clean = _strSub(key, 1, nulPos - 1)
-								local cleanOrig = activeSpoofWrite[clean]
-								if cleanOrig then
-									local writeSpoof = limbData._writeSpoof
-									if writeSpoof and writeSpoof(self, data, clean, value, cleanOrig) then
-										return
-									end
-								end
-							end
-						elseif limbData._writeNegCount < MAX_NEG_CACHE then
-							activeSpoofWrite[key] = false
-							limbData._writeNegCount += 1
-						end
-					elseif limbData._writeNegCount < MAX_NEG_CACHE then
-						activeSpoofWrite[key] = false
-						limbData._writeNegCount += 1
-					end
+			if orig ~= false then
+				if newIndexSlow(self, data, key, value, orig) then
+					return
 				end
 			end
 		end
 		return originalNewIndex(...)
 	end
 
-	local idxClosure     = hideStackFn(rawIndexHook)
-	local newIdxClosure  = hideStackFn(rawNewIndexHook)
-	local indexHooked    = false
-	local newIndexHooked = false
+	return rawIndexHook, rawNewIndexHook, setOriginals
+end]]
 
-	if hasOthHook and hasGetrawmetatable and executorName ~= "potassium" then
-		local mt = getrawmetatable(game)
-		local okIdx, origIdx = pcall(othHookFn, mt.__index, idxClosure)
-		if okIdx and origIdx then
-			originalIndex = origIdx
-			indexHooked   = true
+local function fallbackHookFactory(activeLimbBlocked, activeSpoofRead, activeSpoofWrite, checkcallerFn, indexSlow, newIndexSlow, specialComTag)
+	local originalIndex, originalNewIndex
+	local function setOriginals(oi, oni)
+		originalIndex, originalNewIndex = oi, oni
+	end
 
-			local okNew, origNew = pcall(othHookFn, mt.__newindex, newIdxClosure)
-			if okNew and origNew then
-				originalNewIndex = origNew
-				newIndexHooked   = true
-			elseif othUnhookFn then
-				local okUn, unRes = pcall(othUnhookFn, mt.__index, idxClosure)
-				if not okUn then
-					okUn, unRes = pcall(othUnhookFn, mt.__index)
+	local function rawIndexHook(...)
+		local self = ...
+		local data = activeLimbBlocked[self]
+		if data then
+			local _, key = ...
+			local tag = activeSpoofRead[key]
+			if tag ~= false then
+				if tag then
+					if not data._internalWrite and not checkcallerFn() then
+						if tag ~= specialComTag then
+							return data[tag]
+						end
+						local hit, val = indexSlow(data, key, tag, originalIndex)
+						if hit then
+							return val
+						end
+					end
+				else
+					local hit, val = indexSlow(data, key, nil, originalIndex)
+					if hit then
+						return val
+					end
 				end
-				if okUn and unRes ~= false and mt.__index ~= idxClosure then
-					indexHooked = false
+			end
+		end
+		return originalIndex(...)
+	end
+
+	local function rawNewIndexHook(...)
+		local self = ...
+		local data = activeLimbBlocked[self]
+		if data then
+			local _, key, value = ...
+			local orig = activeSpoofWrite[key]
+			if orig ~= false then
+				if newIndexSlow(self, data, key, value, orig) then
+					return
 				end
+			end
+		end
+		return originalNewIndex(...)
+	end
+
+	return rawIndexHook, rawNewIndexHook, setOriginals
+end
+
+local function getOrCreateHookClosures()
+	if limbData._idxClosure and limbData._newIdxClosure and limbData._setHookOriginals then
+		return limbData._idxClosure, limbData._newIdxClosure, limbData._setHookOriginals
+	end
+	local factory = nil
+	if hasLoadstring then
+		local okCompile, chunk = pcall(loadstring, NATIVE_HOOK_FACTORY_SRC)
+		if okCompile and type(chunk) == "function" then
+			local okRun, res = pcall(chunk)
+			if okRun and type(res) == "function" then
+				factory = res
 			end
 		end
 	end
+	if not factory then
+		factory = fallbackHookFactory
+	end
+	local rawIdx, rawNewIdx, setOriginals = factory(
+		limbBlocked,
+		spoofReadKeys,
+		spoofWriteKeys,
+		_checkcaller,
+		handleIndexSlow,
+		handleNewIndexSlow,
+		READ_SPECIAL_COM
+	)
+	limbData._idxClosure       = hideStackFn(rawIdx)
+	limbData._newIdxClosure    = hideStackFn(rawNewIdx)
+	limbData._setHookOriginals = setOriginals
+	return limbData._idxClosure, limbData._newIdxClosure, limbData._setHookOriginals
+end
 
-	if not (indexHooked and newIndexHooked) and hasHookmetamethod then
-		if not indexHooked then
-			local okIdx, origIdx = pcall(hookmetamethod, game, "__index", idxClosure)
-			if okIdx and origIdx then
-				originalIndex = origIdx
-				indexHooked   = true
-			end
-		end
-		if indexHooked and not newIndexHooked then
+local function ensureHooksArmed()
+	if limbData._hooksArmed then
+		return true
+	end
+	if not hasCheckcaller then
+		return false
+	end
+
+	local idxClosure, newIdxClosure, setOriginals = getOrCreateHookClosures()
+	local originalIndex, originalNewIndex
+	local indexHooked    = false
+	local newIndexHooked = false
+	local backend        = nil
+
+	if hasHookmetamethod then
+		local okIdx, origIdx = pcall(hookmetamethod, game, "__index", idxClosure)
+		if okIdx and origIdx then
+			originalIndex = origIdx
+			indexHooked   = true
 			local okNew, origNew = pcall(hookmetamethod, game, "__newindex", newIdxClosure)
 			if okNew and origNew then
 				originalNewIndex = origNew
 				newIndexHooked   = true
+				backend          = "hookmetamethod"
+			else
+				pcall(hookmetamethod, game, "__index", origIdx)
+				originalIndex = nil
+				indexHooked   = false
 			end
 		end
 	end
@@ -1120,28 +1219,65 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	if not (indexHooked and newIndexHooked) and hasGetrawmetatable and hasSetreadonly then
 		local mt = getrawmetatable(game)
 		setreadonly(mt, false)
-		if not indexHooked then
-			originalIndex = mt.__index
-			mt.__index    = idxClosure
-			indexHooked   = true
-		end
-		if not newIndexHooked then
-			originalNewIndex = mt.__newindex
-			mt.__newindex    = newIdxClosure
-			newIndexHooked   = true
-		end
+		originalIndex    = mt.__index
+		originalNewIndex = mt.__newindex
+		mt.__index       = idxClosure
+		mt.__newindex    = newIdxClosure
 		setreadonly(mt, true)
+		indexHooked    = true
+		newIndexHooked = true
+		backend        = "rawmt"
 	end
 
 	if indexHooked and newIndexHooked then
+		setOriginals(originalIndex, originalNewIndex)
 		limbData._origIndex         = originalIndex
 		limbData._origNewIndex      = originalNewIndex
+		limbData._hookBackend       = backend
+		limbData._hooksArmed        = true
 		limbData._hooksV2Installed  = true
 		limbData._hooksV2DynamicCOM = true
 		spoofReadKeys.AssemblyCenterOfMass = READ_SPECIAL_COM
 		spoofReadKeys.assemblyCenterOfMass = READ_SPECIAL_COM
+		return true
+	end
+	return false
+end
+
+local function disarmHooks()
+	if not limbData._hooksArmed then
+		return
+	end
+	local origIdx = limbData._origIndex
+	local origNew = limbData._origNewIndex
+	local backend = limbData._hookBackend
+	if not (origIdx and origNew) then
+		return
+	end
+
+	local restored = false
+	if backend == "hookmetamethod" and hasHookmetamethod then
+		local ok1 = pcall(hookmetamethod, game, "__index", origIdx)
+		local ok2 = pcall(hookmetamethod, game, "__newindex", origNew)
+		restored = ok1 and ok2
+	elseif backend == "rawmt" and hasGetrawmetatable and hasSetreadonly then
+		local mt = getrawmetatable(game)
+		setreadonly(mt, false)
+		mt.__index    = origIdx
+		mt.__newindex = origNew
+		setreadonly(mt, true)
+		restored = true
+	end
+
+	if restored then
+		limbData._hooksArmed       = false
+		limbData._hooksV2Installed = false
+		limbData._origIndex        = nil
+		limbData._origNewIndex     = nil
 	end
 end
+
+limbData._disarmHooks = disarmHooks
 
 local function recalcEntryDistFields(entry, rangeMult)
 	local radius = entry.LimbRadius
@@ -1366,13 +1502,15 @@ function LimbExtender:_saveEntryData(char, limb)
 	entry.OriginalRootPriority = limb.RootPriority
 	entry._realChangedSig      = limb.Changed
 
-	if limbData._hooksV2Installed then
+	local hooksReady = ensureHooksArmed()
+	if hooksReady then
 		capturePhysicsSnapshot(entry, limb)
 	end
 	entry._internalWrite = false
 
 	limbBlocked[limb] = entry
 	limbData._active  = true
+	sweepDeadLimbBlocked()
 
 	return entry
 end
@@ -1694,7 +1832,9 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 	if count <= 0 then
 		limbData._active = false
 		self:_stopDynamicLoop()
+		disarmHooks()
 	end
+	sweepDeadLimbBlocked()
 	table.clear(entry)
 end
 
@@ -1853,7 +1993,9 @@ function LimbExtender:_restoreAllCachedLimbs()
 	table.clear(list)
 	table.clear(self._cacheIndex)
 	self._cacheCount = 0
+	table.clear(limbBlocked)
 	limbData._active = false
+	disarmHooks()
 end
 
 function LimbExtender:_teardownAllTargets()
