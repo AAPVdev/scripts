@@ -442,10 +442,13 @@ function TargetEntry.new(manager, model, playerObject, dir, cachedHumanoid, preF
 		_deathConn    = nil,
 		_ffAddConn    = nil,
 		_ffRemConn    = nil,
-		_humWaitConn  = nil,
-		_limbConn     = nil,
-		_limbWaitConn = nil,
-		_pathConns    = nil,
+		_humWaitConn        = nil,
+		_limbConn           = nil,
+		_limbWaitConn       = nil,
+		_pathConns          = nil,
+		_filterAttrConn     = nil,
+		_filterChildConn    = nil,
+		_filterReevalQueued = false,
 	}, TargetEntry)
 
 	if playerObject ~= nil then
@@ -968,8 +971,46 @@ function TargetEntry:_updateTrackedState(fromDeath, wasRevived)
 	end
 end
 
+function TargetEntry:_disconnectFilterWatch()
+	self._filterAttrConn     = disconnectConn(self._filterAttrConn)
+	self._filterChildConn    = disconnectConn(self._filterChildConn)
+	self._filterReevalQueued = false
+end
+
+function TargetEntry:_bindFilterWatch()
+	if self._destroyed or self._eligible or self._filterAttrConn then return end
+	local model = self.model
+	if not isLiveInstance(model) then return end
+	local mgr = self._manager
+	if mgr._settings.NPC_REQUIRE_HUMANOID == false or type(mgr._settings.NPC_FILTER) ~= "function" then
+		return
+	end
+
+	local gen = mgr._generation
+	local function queueReeval()
+		if self._destroyed or self._eligible or self._filterReevalQueued then return end
+		self._filterReevalQueued = true
+		task.defer(function()
+			self._filterReevalQueued = false
+			if self._destroyed or self._eligible or not mgr._running or not mgr._npcConnsStarted
+				or mgr._generation ~= gen or mgr._npcSet[model] ~= self then
+				return
+			end
+			if not self:IsStructurallyValid() then
+				mgr:_unregisterNPC(model)
+				return
+			end
+			self:EvaluateFilter(false)
+		end)
+	end
+
+	self._filterAttrConn  = model.AttributeChanged:Connect(queueReeval)
+	self._filterChildConn = model.ChildAdded:Connect(queueReeval)
+end
+
 function TargetEntry:EvaluateFilter(preFiltered)
 	if self._destroyed or self.player ~= nil then return end
+
 	local eligible = true
 	if not preFiltered then
 		local filter = self._manager._settings.NPC_FILTER
@@ -981,6 +1022,7 @@ function TargetEntry:EvaluateFilter(preFiltered)
 	self._eligible = eligible
 
 	if eligible then
+		self:_disconnectFilterWatch()
 		if not self._ancestryConn then
 			self:_bindAncestry()
 			self:_refreshStream()
@@ -995,6 +1037,14 @@ function TargetEntry:EvaluateFilter(preFiltered)
 	end
 
 	self:_updateTrackedState(false, false)
+
+	if not eligible and not self._destroyed
+		and self._manager._settings.NPC_REQUIRE_HUMANOID ~= false
+		and type(self._manager._settings.NPC_FILTER) == "function" then
+		self:_bindFilterWatch()
+	else
+		self:_disconnectFilterWatch()
+	end
 end
 
 function TargetEntry:IsStructurallyValid()
@@ -1017,6 +1067,7 @@ function TargetEntry:Destroy()
 	self._tracked    = false
 	self._destroyed  = true
 
+	self:_disconnectFilterWatch()
 	self:_teardownLimbTracking(false)
 	self:_teardownGuard()
 	self._ancestryConn = disconnectConn(self._ancestryConn)
@@ -1656,13 +1707,13 @@ function Manager:_checkNPCStructural(model, allowMissingWatch)
 	return true, false, hum
 end
 
-function Manager:_registerNPC(model, dir, isInitialScan)
+function Manager:_registerNPC(model, dir, isInitialScan, skipHumanoidWatch)
 	if self._destroyed or not model then return false end
 	if not isParented(model) then return false end
 	if self._npcSet[model] or self._pendingWatchConns[model] then return false end
 	if not isInitialScan and not isLiveInstance(model) then return false end
 
-	local allowWatch = not isInitialScan
+	local allowWatch = (not isInitialScan) and (not skipHumanoidWatch)
 	local valid, missingHumanoid, hum = self:_checkNPCStructural(model, allowWatch)
 	if not valid then
 		if allowWatch and missingHumanoid then
@@ -1671,7 +1722,19 @@ function Manager:_registerNPC(model, dir, isInitialScan)
 		return false
 	end
 
-	self:_finishRegisterNPC(model, dir, hum)
+	local preFiltered = false
+	if self._settings.NPC_REQUIRE_HUMANOID == false then
+		local filter = self._settings.NPC_FILTER
+		if type(filter) == "function" then
+			local okF, resF = pcall(filter, model)
+			if not (okF and resF) then
+				return false
+			end
+			preFiltered = true
+		end
+	end
+
+	self:_finishRegisterNPC(model, dir, hum, preFiltered)
 	return true
 end
 
@@ -1935,6 +1998,90 @@ function Manager:_bindDirectoryEntry(entry)
 	end
 end
 
+function Manager:_scanDirectoryTree(dir, uid, gen, isWorkspaceFallback)
+	task.spawn(function()
+		local stack   = { dir }
+		local top     = 1
+		local budget  = 0
+		local cam     = Workspace.CurrentCamera
+		local localCh = self:GetLocalCharacter()
+
+		while top > 0 do
+			if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
+				return
+			end
+
+			local node = stack[top]
+			stack[top] = nil
+			top        = top - 1
+
+			if isParented(node) or node == Workspace then
+				local children = node:GetChildren()
+				for i = 1, #children do
+					local child = children[i]
+					if child ~= Terrain and child ~= cam and child ~= localCh then
+						local cn = child.ClassName
+						if NON_CONTAINER_CLASSES[cn] then
+							budget = budget + 1
+						elseif cn == "Model" or child:IsA("Model") then
+							if not self._npcSet[child] and not self._customCharToPlayer[child] then
+								local hum = child:FindFirstChildOfClass("Humanoid")
+								if hum then
+									if not self:GetPlayerFromCharacter(child) then
+										self:_finishRegisterNPC(child, dir, hum)
+									end
+									budget = budget + 8
+								elseif self._settings.NPC_REQUIRE_HUMANOID == false then
+									local filter = self._settings.NPC_FILTER
+									local hasFilter = type(filter) == "function"
+									local accepted = false
+									if hasFilter then
+										local okF, resF = pcall(filter, child)
+										accepted = okF and resF == true
+									else
+										accepted = not isWorkspaceFallback
+									end
+									if accepted and not self:GetPlayerFromCharacter(child) then
+										self:_finishRegisterNPC(child, dir, nil, hasFilter)
+										budget = budget + 8
+									else
+										top        = top + 1
+										stack[top] = child
+										budget     = budget + 1
+									end
+								else
+									top        = top + 1
+									stack[top] = child
+									budget     = budget + 1
+								end
+							end
+						elseif cn == "Folder" then
+							top        = top + 1
+							stack[top] = child
+							budget     = budget + 1
+						elseif not child:IsA("BasePart")
+							and not child:IsA("Tool")
+							and not child:IsA("Accoutrement") then
+							top        = top + 1
+							stack[top] = child
+							budget     = budget + 1
+						else
+							budget = budget + 1
+						end
+					end
+				end
+
+				if budget >= DESC_SCAN_SLICE and top > 0 then
+					budget = 0
+					task.wait()
+					cam     = Workspace.CurrentCamera
+					localCh = self:GetLocalCharacter()
+				end
+			end
+		end
+	end)
+end
+
 function Manager:_activateDirectory(dir, useDescendants)
 	if not dir or not self._npcConnections then return nil end
 
@@ -1950,157 +2097,44 @@ function Manager:_activateDirectory(dir, useDescendants)
 	self._dirRefCount[dir] = 1
 
 	local gen = self._generation
+	local isWorkspaceFallback = useDescendants == true
 
-	if useDescendants then
-		self._npcConnections:Connect(dir.DescendantAdded, function(desc)
-			if not desc:IsA("Model") or self:_isIgnoredNPCAncestry(desc, dir) then return end
-			task.defer(function()
-				if self._running and self._npcConnsStarted
-					and not self._destroyed
-					and self._generation == gen
-					and self._dirUidMap[dir] == uid
-					and isParented(desc)
-					and not self:_isIgnoredNPCAncestry(desc, dir) then
-					self:_registerNPC(desc, dir, false)
-				end
-			end)
-		end, uid .. "_DescendantAdded")
+	self._npcConnections:Connect(dir.DescendantAdded, function(desc)
+		local model
+		if desc.ClassName == "Humanoid" then
+			local parent = desc.Parent
+			if not parent or not parent:IsA("Model") or self._npcSet[parent] then return end
+			model = parent
+		elseif desc:IsA("Model") then
+			if self._npcSet[desc] then return end
+			model = desc
+		else
+			return
+		end
 
-		self._npcConnections:Connect(dir.DescendantRemoving, function(desc)
-			if not desc:IsA("Model") then return end
-			self:_unregisterNPC(desc)
-		end, uid .. "_DescendantRemoving")
+		if self:_isIgnoredNPCAncestry(model, dir) then return end
 
-		task.spawn(function()
-			local stack   = { dir }
-			local top     = 1
-			local budget  = 0
-			local cam     = Workspace.CurrentCamera
-			local localCh = self:GetLocalCharacter()
-
-			while top > 0 do
-				if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
-					return
-				end
-
-				local node = stack[top]
-				stack[top] = nil
-				top        = top - 1
-
-				if isParented(node) or node == Workspace then
-					local children = node:GetChildren()
-					for i = 1, #children do
-						local child = children[i]
-						if child ~= Terrain and child ~= cam and child ~= localCh then
-							local cn = child.ClassName
-							if NON_CONTAINER_CLASSES[cn] then
-								budget = budget + 1
-							elseif cn == "Model" or child:IsA("Model") then
-								if not self._npcSet[child] and not self._customCharToPlayer[child] then
-									local hum = child:FindFirstChildOfClass("Humanoid")
-									if hum then
-										if not self:GetPlayerFromCharacter(child) then
-											self:_finishRegisterNPC(child, dir, hum)
-										end
-										budget = budget + 8
-									elseif self._settings.NPC_REQUIRE_HUMANOID == false then
-										local filter = self._settings.NPC_FILTER
-										local accepted = false
-										if type(filter) == "function" then
-											local okF, resF = pcall(filter, child)
-											accepted = okF and resF == true
-										end
-										if accepted and not self:GetPlayerFromCharacter(child) then
-											self:_finishRegisterNPC(child, dir, nil, true)
-											budget = budget + 8
-										else
-											top        = top + 1
-											stack[top] = child
-											budget     = budget + 1
-										end
-									else
-										top        = top + 1
-										stack[top] = child
-										budget     = budget + 1
-									end
-								end
-							elseif cn == "Folder" then
-								top        = top + 1
-								stack[top] = child
-								budget     = budget + 1
-							elseif not child:IsA("BasePart")
-								and not child:IsA("Tool")
-								and not child:IsA("Accoutrement") then
-								top        = top + 1
-								stack[top] = child
-								budget     = budget + 1
-							else
-								budget = budget + 1
-							end
-						end
-					end
-
-					if budget >= DESC_SCAN_SLICE and top > 0 then
-						budget = 0
-						task.wait()
-						cam     = Workspace.CurrentCamera
-						localCh = self:GetLocalCharacter()
-					end
-				end
+		task.defer(function()
+			if self._running and self._npcConnsStarted
+				and not self._destroyed
+				and self._generation == gen
+				and self._dirUidMap[dir] == uid
+				and isParented(model)
+				and not self._npcSet[model]
+				and not self:_isIgnoredNPCAncestry(model, dir) then
+				self:_registerNPC(model, dir, false, true)
 			end
 		end)
-	else
-		self._npcConnections:Connect(dir.ChildAdded, function(desc)
-			if not desc:IsA("Model") then return end
-			task.defer(function()
-				if self._running and self._npcConnsStarted
-					and not self._destroyed
-					and self._generation == gen
-					and self._dirUidMap[dir] == uid then
-					self:_registerNPC(desc, dir, false)
-				end
-			end)
-		end, uid .. "_ChildAdded")
+	end, uid .. "_DescendantAdded")
 
-		self._npcConnections:Connect(dir.ChildRemoved, function(desc)
-			if not desc:IsA("Model") then return end
+	self._npcConnections:Connect(dir.DescendantRemoving, function(desc)
+		if not desc:IsA("Model") then return end
+		if self._npcSet[desc] or self._pendingWatchConns[desc] then
 			self:_unregisterNPC(desc)
-		end, uid .. "_ChildRemoved")
-
-		local raw = dir:GetChildren()
-		local candidates = {}
-		for i = 1, #raw do
-			local inst = raw[i]
-			if inst:IsA("Model") then
-				candidates[#candidates + 1] = inst
-			end
 		end
+	end, uid .. "_DescendantRemoving")
 
-		if #candidates > 0 then
-			task.spawn(function()
-				local BUDGET_LIMIT = 400
-				local budget       = 0
-				local count        = #candidates
-
-				for i = 1, count do
-					if not self._running or self._destroyed or self._generation ~= gen or self._dirUidMap[dir] ~= uid then
-						return
-					end
-
-					local cand = candidates[i]
-					if cand.Parent ~= nil then
-						local registered = self:_registerNPC(cand, dir, true)
-						budget = budget + (registered and 8 or 1)
-					end
-
-					if budget >= BUDGET_LIMIT and i < count then
-						budget = 0
-						task.wait()
-					end
-				end
-			end)
-		end
-	end
+	self:_scanDirectoryTree(dir, uid, gen, isWorkspaceFallback)
 
 	return uid
 end
@@ -2148,12 +2182,15 @@ function Manager:_deactivateDirectoryInstance(instance)
 end
 
 local function refreshSingleEntryLimb(entry, hasTarget)
-	if entry and entry._tracked then
+	if not entry or entry._destroyed then return end
+	if entry._tracked then
 		if hasTarget then
 			entry:RefreshLimb()
 		else
 			entry:_teardownLimbTracking(false)
 		end
+	elseif entry._limbReady then
+		entry:_teardownLimbTracking(false)
 	end
 end
 
@@ -2169,7 +2206,7 @@ function Manager:_refreshAllLimbObservers()
 	for _, slot in self._playerTable do
 		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
 		local entry = slot._entry
-		if entry and entry._tracked then
+		if entry and (entry._tracked or entry._limbReady) then
 			if processed < LIMB_REFRESH_SYNC_CAP then
 				processed = processed + 1
 				refreshSingleEntryLimb(entry, hasTarget)
@@ -2182,7 +2219,7 @@ function Manager:_refreshAllLimbObservers()
 
 	for _, entry in self._npcSet do
 		if self._destroyed or not self._running or self._limbRefreshToken ~= token then return end
-		if entry._tracked then
+		if entry._tracked or entry._limbReady then
 			if processed < LIMB_REFRESH_SYNC_CAP then
 				processed = processed + 1
 				refreshSingleEntryLimb(entry, hasTarget)
@@ -2262,7 +2299,7 @@ function Manager:_rescanNPCFilter()
 			if not data:IsStructurallyValid() then
 				self:_unregisterNPC(model)
 			else
-				data:EvaluateFilter()
+				data:EvaluateFilter(false)
 			end
 		end
 	end
@@ -2671,15 +2708,10 @@ function Manager:Set(key, value)
 	if key == "NPC_REQUIRE_HUMANOID" then
 		if self._running and self._npcConnsStarted then
 			if value == false then
-				for dir in self._dirUidMap do
-					if isLiveInstance(dir) and dir ~= Workspace then
-						local children = dir:GetChildren()
-						for i = 1, #children do
-							local cand = children[i]
-							if cand:IsA("Model") and not self._npcSet[cand] then
-								self:_registerNPC(cand, dir, true)
-							end
-						end
+				local gen = self._generation
+				for dir, uid in self._dirUidMap do
+					if isLiveInstance(dir) and (dir ~= Workspace or type(self._settings.NPC_FILTER) == "function") then
+						self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
 					end
 				end
 			else
@@ -2760,6 +2792,14 @@ function Manager:Set(key, value)
 
 	if key == "NPC_FILTER" then
 		self:_rescanNPCFilter()
+		if self._running and self._npcConnsStarted and self._settings.NPC_REQUIRE_HUMANOID == false then
+			local gen = self._generation
+			for dir, uid in self._dirUidMap do
+				if isLiveInstance(dir) and (dir ~= Workspace or type(value) == "function") then
+					self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
+				end
+			end
+		end
 		return
 	end
 
@@ -2851,6 +2891,32 @@ function Manager:SetTargetDead(model, isDead)
 		if slot and slot._entry and slot._character == model then
 			slot._entry:SetDead(isDead)
 		end
+	end
+end
+
+function Manager:ReevaluateNPC(model)
+	if self._destroyed or not self._running or not self._npcConnsStarted then return end
+	if typeof(model) ~= "Instance" or not model:IsA("Model") or not isLiveInstance(model) then return end
+
+	local entry = self._npcSet[model]
+	if entry then
+		if not entry:IsStructurallyValid() then
+			self:_unregisterNPC(model)
+		else
+			entry:EvaluateFilter(false)
+		end
+		return
+	end
+
+	local matchedDir = nil
+	for dir in self._dirUidMap do
+		if isLiveInstance(dir) and model:IsDescendantOf(dir) then
+			matchedDir = dir
+			break
+		end
+	end
+	if matchedDir and not self:_isIgnoredNPCAncestry(model, matchedDir) then
+		self:_registerNPC(model, matchedDir, false, true)
 	end
 end
 
