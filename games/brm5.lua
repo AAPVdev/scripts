@@ -4,15 +4,10 @@ if type(extender) ~= "table" then return end
 local cloneref           = type(cloneref) == "function" and cloneref or function(obj) return obj end
 local hasHookFunction    = type(hookfunction) == "function"
 local hasRestoreFunction = type(restorefunction) == "function"
-local hasSetStackHidden  = type(setstackhidden) == "function"
 local wrapC              = type(newcclosure) == "function" and newcclosure or function(f) return f end
 
-local function hideStackFn(fn)
-	if hasSetStackHidden and type(fn) == "function" then
-		pcall(setstackhidden, fn, true)
-	end
-	return fn
-end
+local globalEnv   = type(getgenv) == "function" and getgenv() or _G
+local hideStackFn = globalEnv.limbExtenderData.util.HideStackFn
 
 -- Services
 local Players = cloneref(game:GetService("Players"))
@@ -37,12 +32,8 @@ for i = 1, #nilInstances do
 end
 if not (worldServiceModule and replicatorServiceModule) then return end
 
-local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
-	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
-	or nil
-local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
-	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
-	or nil
+local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity or nil
+local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity or nil
 
 local prevIdentity = nil
 if getIdentityFn then
@@ -57,46 +48,9 @@ if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity)
 
 if not (okW and okR and worldService and replicatorService) then return end
 
--- Helper Functions (Connection Manager)
-local function createConnectionManager()
-	if type(extender.NewConnectionManager) == "function" then
-		local cm = extender:NewConnectionManager()
-		if cm then return cm end
-	end
-	local conns = {}
-	local manager = {}
-	function manager:Track(conn, label)
-		if not conn then return nil end
-		if label ~= nil then
-			local prev = conns[label]
-			if prev and prev ~= conn and prev.Connected then
-				prev:Disconnect()
-			end
-			conns[label] = conn
-		else
-			conns[conn] = conn
-		end
-		return conn
-	end
-	function manager:Connect(sig, fn, label)
-		if not sig or not fn then return nil end
-		return self:Track(sig:Connect(fn), label)
-	end
-	function manager:DisconnectAll()
-		for _, c in conns do
-			if c and c.Connected then c:Disconnect() end
-		end
-		table.clear(conns)
-	end
-	function manager:Destroy()
-		self:DisconnectAll()
-	end
-	return manager
-end
-
 -- State
-local worldConns  = createConnectionManager()
-local bootConns   = createConnectionManager()
+local worldConns  = extender:NewConnectionManager()
+local bootConns   = extender:NewConnectionManager()
 local localPlayer = Players.LocalPlayer
 
 local actorByModel     = setmetatable({}, { __mode = "ks" })
@@ -122,13 +76,6 @@ local function isExtenderRunning()
 		return extender:IsRunning()
 	end
 	return extender._running == true and not extender._destroyed
-end
-
-local function isLive(inst)
-	if type(extender.IsLiveInstance) == "function" then
-		return extender:IsLiveInstance(inst)
-	end
-	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
 end
 
 local function isValidPlayer(player)
@@ -441,7 +388,7 @@ local function bindActiveWorld(world)
 
 	syncExistingActors()
 
-	if isLive(world) and type(extender.AddDirectory) == "function" then
+	if extender:IsLiveInstance(world) and type(extender.AddDirectory) == "function" then
 		boundWorldDir = world
 		extender:AddDirectory(world)
 	end
@@ -467,7 +414,7 @@ local function cleanup()
 	end
 	boundWorldDir = nil
 	if savedSettings and not extender._destroyed then
-		extender:Set("NPC_REQUIRE_HUMANOID", savedSettings.NPC_REQUIRE_HUMANOID)
+		extender:Set("NPC_DETECTION_MODE", savedSettings.NPC_DETECTION_MODE)
 		extender:Set("NPC_FILTER", savedSettings.NPC_FILTER)
 		extender:Set("CUSTOM_HEALTH_CHECK", savedSettings.CUSTOM_HEALTH_CHECK)
 		extender:Set("CUSTOM_DEATH_EVENTS", savedSettings.CUSTOM_DEATH_EVENTS)
@@ -490,7 +437,7 @@ local function setup()
 	if not savedSettings then
 		local prevResolver = extender:Get("ESP_HEALTH_RESOLVER")
 		savedSettings = {
-			NPC_REQUIRE_HUMANOID   = extender:Get("NPC_REQUIRE_HUMANOID"),
+			NPC_DETECTION_MODE     = extender:Get("NPC_DETECTION_MODE"),
 			NPC_FILTER             = extender:Get("NPC_FILTER"),
 			CUSTOM_HEALTH_CHECK    = extender:Get("CUSTOM_HEALTH_CHECK"),
 			CUSTOM_DEATH_EVENTS    = extender:Get("CUSTOM_DEATH_EVENTS"),
@@ -498,7 +445,7 @@ local function setup()
 			wroteESPHealthResolver = prevResolver == nil,
 		}
 	end
-	extender:Set("NPC_REQUIRE_HUMANOID", false)
+	extender:Set("NPC_DETECTION_MODE", "Smart")
 	extender:Set("NPC_FILTER", isBRM5AICharacter)
 	extender:Set("CUSTOM_HEALTH_CHECK", brm5HealthCheck)
 	extender:Set("CUSTOM_DEATH_EVENTS", true)
