@@ -56,7 +56,8 @@ local okBoot, bootErr = pcall(function()
 	-- Constants / Config
 	local CONFIG_FILE = "AXIOS_Config.json"
 	local LIMB_EXTENDER_URLS = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua"
+		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/LimbExtender.lua",
+		"https://api.rubis.app/v2/scrap/DkwppyJ0KaQvou0r/raw",
 	}
 	local CHANGELOG_URLS = {
 		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/changelogs.json",
@@ -197,8 +198,8 @@ local okBoot, bootErr = pcall(function()
 		if type(source) ~= "string" or source == "" or type(loadstring) ~= "function" then
 			return nil
 		end
-		local okCompile, fn = pcall(loadstring, source)
-		return (okCompile and type(fn) == "function") and fn or nil
+		local fn = loadstring(source)
+		return type(fn) == "function" and fn or nil
 	end
 
 	local function fetchLuaSource(urls)
@@ -288,7 +289,7 @@ local okBoot, bootErr = pcall(function()
 	if not uiLE.limbExtender then return end
 
 	if type(uiLE._stopSwitchWorker) == "function" then
-		pcall(uiLE._stopSwitchWorker)
+		uiLE._stopSwitchWorker()
 		uiLE._stopSwitchWorker = nil
 	end
 
@@ -775,7 +776,7 @@ local okBoot, bootErr = pcall(function()
 
 	local function unloadAll()
 		if type(uiLE._stopSwitchWorker) == "function" then
-			pcall(uiLE._stopSwitchWorker)
+			uiLE._stopSwitchWorker()
 			uiLE._stopSwitchWorker = nil
 		end
 		if type(uiLE._cleanupScanners) == "function" then
@@ -1027,6 +1028,11 @@ local okBoot, bootErr = pcall(function()
 		{ label = "Health",        value = "Health" },
 		{ label = "Humanoid.Died", value = "Died"   },
 	}
+	local NPC_DETECTION_MODES = {
+		{ label = "Humanoid Only",       value = "Humanoid" },
+		{ label = "Smart (No-Humanoid)", value = "Smart"    },
+		{ label = "All (Dirs Only)",     value = "All"      },
+	}
 	local TEAM_MODES = {
 		{ label = "None",           value = "none"      },
 		{ label = "Different Team", value = "different" },
@@ -1171,6 +1177,21 @@ local okBoot, bootErr = pcall(function()
 
 			uiLE.activeUI = { Window = Window, version = version }
 
+			local function createSidebarSection(title)
+				if version == 2 and type(Window.CreateSection) == "function" then
+					pcall(Window.CreateSection, Window, { name = title })
+				end
+			end
+
+			local function setElementLocked(handle, locked, reason)
+				if version ~= 2 or not handle then return end
+				if locked and type(handle.Lock) == "function" then
+					pcall(handle.Lock, handle, reason)
+				elseif not locked and type(handle.Unlock) == "function" then
+					pcall(handle.Unlock, handle)
+				end
+			end
+
 			local function createTab(name)
 				if version == 1 then
 					return Window:CreateTab(name)
@@ -1187,12 +1208,11 @@ local okBoot, bootErr = pcall(function()
 			end
 
 			local function createDivider(tab, text)
+				if type(tab.CreateDivider) ~= "function" then return end
 				if version == 1 then
-					if type(tab.CreateDivider) == "function" then
-						pcall(tab.CreateDivider, tab)
-					end
-				elseif type(tab.CreateDivider) == "function" then
-					pcall(tab.CreateDivider, tab, { text = text })
+					tab:CreateDivider()
+				else
+					tab:CreateDivider({ text = text })
 				end
 			end
 
@@ -1327,6 +1347,78 @@ local okBoot, bootErr = pcall(function()
 				end
 			end
 
+			local function createToggleRow(tab, items)
+				local handles = table.create(#items)
+				local container = tab
+				if version == 2 and type(tab.CreateGroup) == "function" then
+					local okGrp, grp = pcall(tab.CreateGroup, tab, { direction = "row" })
+					if okGrp and grp and type(grp.CreateToggle) == "function" then
+						container = grp
+					end
+				end
+				for i = 1, #items do
+					local item = items[i]
+					handles[i] = createToggle(container, item.name, item.flag, item.default, item.callback, item.description)
+				end
+				return handles
+			end
+
+			local function createLodMatrix(tab)
+				if version == 2 and type(tab.CreateGroup) == "function" then
+					local okRow, rowGrp = pcall(tab.CreateGroup, tab, { direction = "row" })
+					if okRow and rowGrp and type(rowGrp.CreateGroup) == "function" then
+						for i = 1, #LOD_TIERS do
+							local tier      = LOD_TIERS[i]
+							local key       = tier.key
+							local tierFlags = ctrl:Get(key)
+							local hasTable  = type(tierFlags) == "table"
+							local okCol, colGrp = pcall(rowGrp.CreateGroup, rowGrp, { direction = "column" })
+							if okCol and colGrp and type(colGrp.CreateToggle) == "function" then
+								local shortTitle = string.match(tier.label, "^(%S+)") or tier.label
+								if type(colGrp.CreateSection) == "function" then
+									colGrp:CreateSection({ name = shortTitle })
+								end
+								for j = 1, #LOD_FEATURES do
+									local feature = LOD_FEATURES[j]
+									local field   = feature.field
+									createToggle(
+										colGrp,
+										feature.name,
+										key .. "_" .. field,
+										hasTable and tierFlags[field] == true,
+										function(v)
+											setLodFlag(key, field, v)
+										end
+									)
+								end
+							end
+						end
+						return
+					end
+				end
+
+				for i = 1, #LOD_TIERS do
+					local tier      = LOD_TIERS[i]
+					local key       = tier.key
+					local tierFlags = ctrl:Get(key)
+					local hasTable  = type(tierFlags) == "table"
+					createSection(tab, tier.label)
+					for j = 1, #LOD_FEATURES do
+						local feature = LOD_FEATURES[j]
+						local field   = feature.field
+						createToggle(
+							tab,
+							feature.name,
+							key .. "_" .. field,
+							hasTable and tierFlags[field] == true,
+							function(v)
+								setLodFlag(key, field, v)
+							end
+						)
+					end
+				end
+			end
+
 			local function createButtonRow(tab, buttons)
 				if version == 2 and type(tab.CreateGroup) == "function" then
 					local okGrp, grp = pcall(tab.CreateGroup, tab, { direction = "row" })
@@ -1352,24 +1444,23 @@ local okBoot, bootErr = pcall(function()
 				if version == 1 then
 					tab:CreateParagraph({ Title = title, Content = content })
 				elseif type(tab.CreateText) == "function" then
-					pcall(tab.CreateText, tab, { name = title, text = content })
+					tab:CreateText({ name = title, text = content })
 				end
 			end
 
 			local function createInput(tab, name, flag, placeholder, currentValue, callback, description)
 				if type(tab.CreateInput) ~= "function" then return nil end
 				if version == 1 then
-					local ok, w = pcall(tab.CreateInput, tab, {
-						Name                    = name,
-						Flag                    = flag,
-						CurrentValue            = currentValue or "",
-						PlaceholderText         = placeholder or "",
+					return tab:CreateInput({
+						Name                     = name,
+						Flag                     = flag,
+						CurrentValue             = currentValue or "",
+						PlaceholderText          = placeholder or "",
 						RemoveTextAfterFocusLost = false,
-						Callback                = callback,
+						Callback                 = callback,
 					})
-					return ok and w or nil
 				else
-					local ok, w = pcall(tab.CreateInput, tab, {
+					return tab:CreateInput({
 						name        = name,
 						description = description,
 						flag        = flag,
@@ -1377,23 +1468,22 @@ local okBoot, bootErr = pcall(function()
 						placeholder = placeholder or "",
 						callback    = callback,
 					})
-					return ok and w or nil
 				end
 			end
 
-			local Tabs = {
-				General    = createTab("General"),
-				Targeting  = createTab("Targeting"),
-				Appearance = createTab("Appearance"),
-			}
-			if isPC then
-				Tabs.ESP = createTab("ESP")
-			end
+			local Tabs = {}
 
-			createSection(Tabs.General, "Master Control")
+			-- Extender
+			createSidebarSection("Extender")
+			Tabs.Hitbox  = createTab("Hitbox")
+			Tabs.Filters = createTab("Filters")
+			Tabs.NPCs    = createTab("NPCs")
+
+			-- Hitbox tab
+			createSection(Tabs.Hitbox, "Control")
 
 			local modifyLimbsToggle = createToggle(
-				Tabs.General,
+				Tabs.Hitbox,
 				"Modify Limbs",
 				"ModifyLimbs",
 				isControllerRunning(),
@@ -1416,95 +1506,103 @@ local okBoot, bootErr = pcall(function()
 					ctrl:Toggle(nextState)
 				end
 			end
-			createKeybind(Tabs.General, "Toggle Keybind", "ToggleKeybind", "L", toggleLimbs)
+			createKeybind(Tabs.Hitbox, "Toggle Keybind", "ToggleKeybind", "L", toggleLimbs)
 
-			createSection(Tabs.General, "Interface")
-
-			local themes       = version == 1 and THEMES_V1 or THEMES_V2
-			local defaultTheme = version == 1 and "Default" or "default"
-
-			createDropdown(Tabs.General, "Current Theme", "CurrentTheme", themes, defaultTheme, false, function(selected)
-				if type(selected) == "string" and selected ~= "" then
-					if version == 1 then
-						if type(Window.ModifyTheme) == "function" then
-							pcall(Window.ModifyTheme, selected)
-						end
-					elseif type(Window.ChangeTheme) == "function" then
-						pcall(Window.ChangeTheme, Window, selected)
-					end
-				end
-			end)
-
-			local switchLabel = version == 1 and "Switch to Gen2 UI" or "Switch to Gen1 UI"
-			createButtonRow(Tabs.General, {
-				{
-					name        = switchLabel,
-					description = "Swap between Rayfield Gen1 and Gen2 without losing controller state",
-					callback    = function()
-						requestUISwitch(version == 1 and 2 or 1)
-					end,
-				},
-				{
-					name        = "Unload AXIOS",
-					description = "Tear down UI, scanners, and controller cleanly",
-					callback    = function()
-						task.defer(unloadAll)
-					end,
-				},
-			})
-
-			createSection(Tabs.Targeting, "Target Selection")
-			createToggle(Tabs.Targeting, "Players", "PLAYER_ENABLED", true)
-			createToggle(Tabs.Targeting, "NPCs", "NPC_ENABLED", false)
-			createToggle(Tabs.Targeting, "ForceField Check", "FORCEFIELD_CHECK", false)
-			createToggle(Tabs.Targeting, "Ignore Dead Targets", "STOP_TRACKING_ON_DEATH", true)
-
-			local deathMethodOptions, deathOptionToMethod, defaultDeathLabel = buildLabeledDropdownOptions(
-				DEATH_METHODS, ctrl:Get("DEATH_DETECT_METHOD") or "Health", "Health"
-			)
-			createDropdown(Tabs.Targeting, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
-				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
-			end, nil, "Choose whether dead targets are detected via Health == 0 or Humanoid.Died")
-
-			local teamModeOptions, teamOptionToMode, defaultTeamLabel = buildLabeledDropdownOptions(
-				TEAM_MODES, ctrl:Get("TEAM_MODE") or "none", "None"
-			)
-			createDropdown(Tabs.Targeting, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
-				ctrl:Set("TEAM_MODE", teamOptionToMode[selected] or "none")
-			end, nil, "Filter targets by team relation, whitelist, or blacklist")
-
-			createSection(Tabs.Targeting, "Limb Focus")
+			createSection(Tabs.Hitbox, "Limb")
 			local currentTargetLimb = ctrl:Get("TARGET_LIMB") or "Head"
 			local existingLimbs     = #scannedLimbs > 0 and table.clone(scannedLimbs) or { currentTargetLimb }
 			if not scannedLimbSet[currentTargetLimb] and existingLimbs[1] ~= currentTargetLimb then
 				table.insert(existingLimbs, 1, currentTargetLimb)
 			end
-			local targetLimbDropdown = createDropdown(Tabs.Targeting, "Target Limb", "TARGET_LIMB",
+			uiLE.targetLimbDropdown = createDropdown(Tabs.Hitbox, "Target Limb", "TARGET_LIMB",
 				existingLimbs, currentTargetLimb, false, function(selected)
 					if type(selected) == "string" and selected ~= "" then
 						ctrl:Set("TARGET_LIMB", selected)
 					end
 				end)
-			uiLE.targetLimbDropdown = targetLimbDropdown
+			createSlider(Tabs.Hitbox, "Limb Size", "LIMB_SIZE", { 1, 30 }, 0.5, "", 15)
+			createSlider(Tabs.Hitbox, "Limb Transparency", "LIMB_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.7)
+			createToggleRow(Tabs.Hitbox, {
+				{ name = "Limb Collisions", flag = "LIMB_CAN_COLLIDE", default = false },
+				{ name = "Limb CanTouch",   flag = "LIMB_CAN_TOUCH",   default = false },
+			})
 
-			createSection(Tabs.Targeting, "Team Lists")
+			createDivider(Tabs.Hitbox, "Scaling")
+			createSection(Tabs.Hitbox, "Proximity Shrink")
+			local shrinkRangeSlider
+			local shrinkRateSlider
+			local function syncShrinkLocks(enabled)
+				setElementLocked(shrinkRangeSlider, not enabled, "Enable Proximity Shrink")
+				setElementLocked(shrinkRateSlider, not enabled, "Enable Proximity Shrink")
+			end
+			createToggle(Tabs.Hitbox, "Shrink Enabled", "DYNAMIC_SCALE_ENABLED", true, function(v)
+				ctrl:Set("DYNAMIC_SCALE_ENABLED", v)
+				syncShrinkLocks(v == true)
+			end, "Automatically scale down extended limbs when targets get close")
+			shrinkRangeSlider = createSlider(Tabs.Hitbox, "Shrink Range", "DYNAMIC_SCALE_RANGE_MULT", { 0.2, 5 }, 0.1, "x", 1.5, "Multiplier on limb size controlling when shrink begins")
+			shrinkRateSlider  = createSlider(Tabs.Hitbox, "Update Rate", "DYNAMIC_SCALE_UPDATE_RATE", { 5, 60 }, 1, "Hz", 8, "How often proximity scaling recalculates per second")
+			syncShrinkLocks(ctrl:Get("DYNAMIC_SCALE_ENABLED") ~= false)
+
+			-- Filters tab
+			createSection(Tabs.Filters, "Player Rules")
+			createToggle(Tabs.Filters, "Players", "PLAYER_ENABLED", true)
+			local deathMethodDropdown
+			local function syncDeathLock(enabled)
+				setElementLocked(deathMethodDropdown, not enabled, "Enable Ignore Dead Targets")
+			end
+			createToggleRow(Tabs.Filters, {
+				{ name = "ForceField Check",    flag = "FORCEFIELD_CHECK",       default = false },
+				{
+					name     = "Ignore Dead Targets",
+					flag     = "STOP_TRACKING_ON_DEATH",
+					default  = true,
+					callback = function(v)
+						ctrl:Set("STOP_TRACKING_ON_DEATH", v)
+						syncDeathLock(v == true)
+					end,
+				},
+			})
+
+			local deathMethodOptions, deathOptionToMethod, defaultDeathLabel = buildLabeledDropdownOptions(
+				DEATH_METHODS, ctrl:Get("DEATH_DETECT_METHOD") or "Health", "Health"
+			)
+			deathMethodDropdown = createDropdown(Tabs.Filters, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
+				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
+			end, nil, "Choose whether dead targets are detected via Health == 0 or Humanoid.Died")
+			syncDeathLock(ctrl:Get("STOP_TRACKING_ON_DEATH") ~= false)
+
+			createSection(Tabs.Filters, "Teams")
+			local function syncTeamLocks(mode)
+				setElementLocked(uiLE.whitelistTeamsDropdown, mode ~= "whitelist", "Set Team Filter to Whitelist")
+				setElementLocked(uiLE.blacklistTeamsDropdown, mode ~= "blacklist", "Set Team Filter to Blacklist")
+			end
+			local teamModeOptions, teamOptionToMode, defaultTeamLabel = buildLabeledDropdownOptions(
+				TEAM_MODES, ctrl:Get("TEAM_MODE") or "none", "None"
+			)
+			createDropdown(Tabs.Filters, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
+				local mode = teamOptionToMode[selected] or "none"
+				ctrl:Set("TEAM_MODE", mode)
+				syncTeamLocks(mode)
+			end, nil, "Filter targets by team relation, whitelist, or blacklist")
+
 			local savedTeamWhitelist = ctrl:Get("TEAM_WHITELIST") or {}
 			local savedTeamBlacklist = ctrl:Get("TEAM_BLACKLIST") or {}
 			local teamOptions        = mergeSavedStringsIntoOptions(
 				scannedTeams, savedTeamWhitelist, savedTeamBlacklist, NO_TEAMS_PLACEHOLDER
 			)
 
-			uiLE.whitelistTeamsDropdown = createDropdown(Tabs.Targeting, "Whitelist Teams", "TEAM_WHITELIST_DROPDOWN",
+			uiLE.whitelistTeamsDropdown = createDropdown(Tabs.Filters, "Whitelist Teams", "TEAM_WHITELIST_DROPDOWN",
 				teamOptions, savedTeamWhitelist, true, function(selected)
 					ctrl:Set("TEAM_WHITELIST", selected)
 				end, NO_TEAMS_PLACEHOLDER)
 
-			uiLE.blacklistTeamsDropdown = createDropdown(Tabs.Targeting, "Blacklist Teams", "TEAM_BLACKLIST_DROPDOWN",
+			uiLE.blacklistTeamsDropdown = createDropdown(Tabs.Filters, "Blacklist Teams", "TEAM_BLACKLIST_DROPDOWN",
 				teamOptions, savedTeamBlacklist, true, function(selected)
 					ctrl:Set("TEAM_BLACKLIST", selected)
 				end, NO_TEAMS_PLACEHOLDER)
+			syncTeamLocks(ctrl:Get("TEAM_MODE") or "none")
 
-			createSection(Tabs.Targeting, "Player Lists")
+			createSection(Tabs.Filters, "Players")
 			if #scannedPlayers == 0 and next(nameToUserId) == nil then
 				scanPlayers()
 			end
@@ -1546,27 +1644,38 @@ local okBoot, bootErr = pcall(function()
 				return entries
 			end
 
-			uiLE.whitelistPlayersDropdown = createDropdown(Tabs.Targeting, "Whitelist Players", "PLAYER_WHITELIST_DROPDOWN",
+			uiLE.whitelistPlayersDropdown = createDropdown(Tabs.Filters, "Whitelist Players", "PLAYER_WHITELIST_DROPDOWN",
 				playerOptions, savedPlayerWhitelistNames, true, function(selectedNames)
 					ctrl:Set("PLAYER_WHITELIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
 
-			uiLE.blacklistPlayersDropdown = createDropdown(Tabs.Targeting, "Blacklist Players", "PLAYER_BLACKLIST_DROPDOWN",
+			uiLE.blacklistPlayersDropdown = createDropdown(Tabs.Filters, "Blacklist Players", "PLAYER_BLACKLIST_DROPDOWN",
 				playerOptions, savedPlayerBlacklistNames, true, function(selectedNames)
 					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
 
-			createSection(Tabs.Targeting, "Pattern Filters")
-			createInput(Tabs.Targeting, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
+			createSection(Tabs.Filters, "Name Patterns")
+			createInput(Tabs.Filters, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
 				local trimmed = trimPatternInput(text)
 				ctrl:Set("NAME_PATTERN", trimmed ~= "" and trimmed or nil)
 			end, "Lua pattern matched against Player.Name; leave empty to match all")
-			createInput(Tabs.Targeting, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
+			createInput(Tabs.Filters, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
 				local trimmed = trimPatternInput(text)
 				ctrl:Set("DISPLAY_NAME_PATTERN", trimmed ~= "" and trimmed or nil)
 			end, "Lua pattern matched against Player.DisplayName; leave empty to match all")
 
-			createSection(Tabs.Targeting, "NPC Directories")
+			-- NPCs tab
+			createSection(Tabs.NPCs, "Detection")
+			createToggle(Tabs.NPCs, "NPCs", "NPC_ENABLED", false)
+
+			local npcDetectOptions, npcDetectOptionToMode, defaultNpcDetectLabel = buildLabeledDropdownOptions(
+				NPC_DETECTION_MODES, ctrl:Get("NPC_DETECTION_MODE") or "Humanoid", "Humanoid Only"
+			)
+			createDropdown(Tabs.NPCs, "NPC Detection", "NPC_DETECTION_MODE", npcDetectOptions, defaultNpcDetectLabel, false, function(selected)
+				ctrl:Set("NPC_DETECTION_MODE", npcDetectOptionToMode[selected] or "Humanoid")
+			end, nil, "Choose how NPCs are detected: Humanoid Only, Smart heuristics, or All models in explicit NPC Directories")
+
+			createSection(Tabs.NPCs, "Directories")
 			local selectedNpcDirs = {}
 
 			local function getStringDirectories()
@@ -1582,12 +1691,12 @@ local okBoot, bootErr = pcall(function()
 
 			local initialNpcDirs = getStringDirectories()
 			local npcDirOptions  = #initialNpcDirs > 0 and initialNpcDirs or { NO_DIRS_PLACEHOLDER }
-			uiLE.npcDirsDropdown = createDropdown(Tabs.Targeting, "NPC Directories", "NPC_DIRECTORIES_DROPDOWN",
+			uiLE.npcDirsDropdown = createDropdown(Tabs.NPCs, "NPC Directories", "NPC_DIRECTORIES_DROPDOWN",
 				npcDirOptions, {}, true, function(selected)
 					selectedNpcDirs = type(selected) == "table" and selected or {}
 				end, NO_DIRS_PLACEHOLDER)
 
-			createInput(Tabs.Targeting, "Add NPC Directory", "ADD_NPC_DIRECTORY", "e.g. Workspace.NPCs", "", function(text)
+			createInput(Tabs.NPCs, "Add NPC Directory", "ADD_NPC_DIRECTORY", "e.g. Workspace.NPCs", "", function(text)
 				local trimmed = trimPatternInput(text)
 				if trimmed == "" then return end
 				local norm = type(ctrl.NormalizeDirectoryPath) == "function" and ctrl:NormalizeDirectoryPath(trimmed) or trimmed
@@ -1598,7 +1707,7 @@ local okBoot, bootErr = pcall(function()
 				end
 			end, "Dot-separated path to an NPC container (e.g. Workspace.NPCs)")
 
-			createButtonRow(Tabs.Targeting, {
+			createButtonRow(Tabs.NPCs, {
 				{
 					name        = "Remove Selected Directories",
 					description = "Remove checked folders from NPC scan list",
@@ -1629,21 +1738,22 @@ local okBoot, bootErr = pcall(function()
 				},
 			})
 
-			createSection(Tabs.Appearance, "Limb Properties")
-			createToggle(Tabs.Appearance, "Limb Collisions", "LIMB_CAN_COLLIDE", false)
-			createToggle(Tabs.Appearance, "Limb CanTouch", "LIMB_CAN_TOUCH", false)
-			createSlider(Tabs.Appearance, "Limb Transparency", "LIMB_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.7)
-			createSlider(Tabs.Appearance, "Limb Size", "LIMB_SIZE", { 1, 30 }, 0.5, "", 15)
+			-- Visuals
+			createSidebarSection("Visuals")
+			Tabs.Chams = createTab("Chams")
 
-			createSection(Tabs.Appearance, "Chams")
-			createToggle(Tabs.Appearance, "Chams Enabled", "CHAMS", false)
-			createToggle(Tabs.Appearance, "Always On Top", "CHAMS_ALWAYS_ON_TOP", false, nil, "Render chams highlights through walls and geometry")
+			createSection(Tabs.Chams, "Highlight")
+			createToggleRow(Tabs.Chams, {
+				{ name = "Chams Enabled", flag = "CHAMS",               default = false },
+				{ name = "Always On Top", flag = "CHAMS_ALWAYS_ON_TOP", default = false, description = "Render chams highlights through walls and geometry" },
+			})
 
+			createSection(Tabs.Chams, "Colors")
 			if version == 1 then
-				createColorPicker(Tabs.Appearance, "Fill Color", "CHAMS_FILL_COLOR")
-				createColorPicker(Tabs.Appearance, "Outline Color", "CHAMS_OUTLINE_COLOR")
-				createSlider(Tabs.Appearance, "Fill Transparency", "CHAMS_FILL_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.5)
-				createSlider(Tabs.Appearance, "Outline Transparency", "CHAMS_OUTLINE_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.5)
+				createColorPicker(Tabs.Chams, "Fill Color", "CHAMS_FILL_COLOR")
+				createColorPicker(Tabs.Chams, "Outline Color", "CHAMS_OUTLINE_COLOR")
+				createSlider(Tabs.Chams, "Fill Transparency", "CHAMS_FILL_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.5)
+				createSlider(Tabs.Chams, "Outline Transparency", "CHAMS_OUTLINE_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.5)
 			else
 				local savedFillColor      = ctrl:Get("CHAMS_FILL_COLOR") or Color3.fromRGB(255, 255, 0)
 				local savedOutlineColor   = ctrl:Get("CHAMS_OUTLINE_COLOR") or Color3.fromRGB(255, 255, 255)
@@ -1652,7 +1762,7 @@ local okBoot, bootErr = pcall(function()
 				local defaultFillAlpha    = 1 - (savedFillTrans ~= nil and savedFillTrans or 0.5)
 				local defaultOutlineAlpha = 1 - (savedOutlineTrans ~= nil and savedOutlineTrans or 0.5)
 
-				Tabs.Appearance:CreateColorPicker({
+				Tabs.Chams:CreateColorPicker({
 					name        = "Fill Color",
 					description = "Highlight fill tint and opacity",
 					flag        = "CHAMS_FILL_COLOR",
@@ -1668,7 +1778,7 @@ local okBoot, bootErr = pcall(function()
 					end,
 				})
 
-				Tabs.Appearance:CreateColorPicker({
+				Tabs.Chams:CreateColorPicker({
 					name        = "Outline Color",
 					description = "Highlight outline tint and opacity",
 					flag        = "CHAMS_OUTLINE_COLOR",
@@ -1685,83 +1795,142 @@ local okBoot, bootErr = pcall(function()
 				})
 			end
 
-			createDivider(Tabs.Appearance, "Scaling")
-			createSection(Tabs.Appearance, "Proximity Shrink")
-			createToggle(Tabs.Appearance, "Shrink Enabled", "DYNAMIC_SCALE_ENABLED", true, nil, "Automatically scale down extended limbs when targets get close")
-			createSlider(Tabs.Appearance, "Shrink Range", "DYNAMIC_SCALE_RANGE_MULT", { 0.2, 5 }, 0.1, "x", 1.5, "Multiplier on limb size controlling when shrink begins")
-			createSlider(Tabs.Appearance, "Update Rate", "DYNAMIC_SCALE_UPDATE_RATE", { 5, 60 }, 1, "Hz", 8, "How often proximity scaling recalculates per second")
-
 			if isPC then
+				Tabs.ESP = createTab("ESP")
+
 				createSection(Tabs.ESP, "General")
-				createToggle(Tabs.ESP, "Enabled", "ESP", true)
-				createToggle(Tabs.ESP, "Filter Local Player", "ESP_FILTER_LOCAL", true)
+				createToggleRow(Tabs.ESP, {
+					{ name = "Enabled",             flag = "ESP",              default = true },
+					{ name = "Filter Local Player", flag = "ESP_FILTER_LOCAL", default = true },
+				})
+
+				local tracerOriginDropdown
+				local offscreenDistSlider
+				local function syncTracerLock(enabled)
+					setElementLocked(tracerOriginDropdown, not enabled, "Enable Tracer")
+				end
+				local function syncOffscreenLock(enabled)
+					setElementLocked(offscreenDistSlider, not enabled, "Enable Off-Screen Arrow")
+				end
 
 				createSection(Tabs.ESP, "Elements")
-				createToggle(Tabs.ESP, "2D Box", "ESP_BOX", true)
-				createToggle(Tabs.ESP, "3D Box", "ESP_BOX3D", false)
-				createToggle(Tabs.ESP, "Tracer", "ESP_TRACER", true)
-				createToggle(Tabs.ESP, "Skeleton", "ESP_SKELETON", true)
-				createToggle(Tabs.ESP, "Health Bar", "ESP_HEALTH", true)
-				createToggle(Tabs.ESP, "Label", "ESP_LABEL", true)
-				createToggle(Tabs.ESP, "Distance Tag", "ESP_DISTANCE", false)
-				createToggle(Tabs.ESP, "Off-Screen Arrow", "ESP_OFFSCREEN_POINT", true)
+				createToggleRow(Tabs.ESP, {
+					{ name = "2D Box", flag = "ESP_BOX",   default = true  },
+					{ name = "3D Box", flag = "ESP_BOX3D", default = false },
+				})
+				createToggleRow(Tabs.ESP, {
+					{
+						name     = "Tracer",
+						flag     = "ESP_TRACER",
+						default  = true,
+						callback = function(v)
+							ctrl:Set("ESP_TRACER", v)
+							syncTracerLock(v == true)
+						end,
+					},
+					{ name = "Skeleton", flag = "ESP_SKELETON", default = true },
+				})
+				createToggleRow(Tabs.ESP, {
+					{ name = "Health Bar", flag = "ESP_HEALTH", default = true },
+					{ name = "Label",      flag = "ESP_LABEL",  default = true },
+				})
+				createToggleRow(Tabs.ESP, {
+					{ name = "Distance Tag", flag = "ESP_DISTANCE", default = false },
+					{
+						name     = "Off-Screen Arrow",
+						flag     = "ESP_OFFSCREEN_POINT",
+						default  = true,
+						callback = function(v)
+							ctrl:Set("ESP_OFFSCREEN_POINT", v)
+							syncOffscreenLock(v == true)
+						end,
+					},
+				})
 
 				local savedOrigin   = ctrl:Get("ESP_TRACER_ORIGIN")
 				local defaultOrigin = (type(savedOrigin) == "string" and table.find(TRACER_ORIGINS, savedOrigin)) and savedOrigin or "Bottom"
-				createDropdown(Tabs.ESP, "Tracer Origin", "ESP_TRACER_ORIGIN", TRACER_ORIGINS, defaultOrigin, false, function(selected)
+				tracerOriginDropdown = createDropdown(Tabs.ESP, "Tracer Origin", "ESP_TRACER_ORIGIN", TRACER_ORIGINS, defaultOrigin, false, function(selected)
 					if type(selected) == "string" and selected ~= "" then
 						ctrl:Set("ESP_TRACER_ORIGIN", selected)
 					end
 				end)
+				syncTracerLock(ctrl:Get("ESP_TRACER") ~= false)
 
-				createSection(Tabs.ESP, "Colors")
+				createSection(Tabs.ESP, "Styling")
 				createColorPicker(Tabs.ESP, "Box / Tracer", "ESP_COLOR")
 				createColorPicker(Tabs.ESP, "3D Box", "ESP_BOX3D_COLOR")
 				createColorPicker(Tabs.ESP, "Skeleton", "ESP_SKELETON_COLOR")
 				createColorPicker(Tabs.ESP, "Health (Full)", "ESP_HEALTH_COLOR")
 				createColorPicker(Tabs.ESP, "Health (Empty)", "ESP_EMPTY_COLOR")
 				createColorPicker(Tabs.ESP, "Text", "ESP_TEXT_COLOR")
-
-				createSection(Tabs.ESP, "Text")
 				createSlider(Tabs.ESP, "Text Size", "ESP_TEXT_SIZE", { 8, 32 }, 1, "px", 16)
 
+				createDivider(Tabs.ESP, "Level of Detail")
 				createSection(Tabs.ESP, "Distance Thresholds")
 				createParagraph(Tabs.ESP, "Level of Detail (LOD)",
-					"Targets within Near Distance use the Near feature set. " ..
-					"Between Near and Medium uses the Medium set. " ..
-					"Beyond Medium up to Max Distance uses the Far set. " ..
-					"Configure each set in the sections below.")
+					"Targets within Near Distance use Near. " ..
+					"Between Near and Medium uses Medium. " ..
+					"Beyond Medium up to Max Distance uses Far.")
 				createSlider(Tabs.ESP, "Near Distance", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set")
 				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250, "Max studs for the Medium LOD feature set")
 				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500, "Hard cutoff beyond which ESP stops rendering")
-				createSlider(Tabs.ESP, "Off-Screen Distance", "ESP_OFFSCREEN_MAX_DISTANCE", { 50, 2000 }, 25, "st", 500, "Max studs to draw off-screen arrows (capped by Max Distance)")
-				createDivider(Tabs.ESP, "LOD Tiers")
+				offscreenDistSlider = createSlider(Tabs.ESP, "Off-Screen Distance", "ESP_OFFSCREEN_MAX_DISTANCE", { 50, 2000 }, 25, "st", 500, "Max studs to draw off-screen arrows (capped by Max Distance)")
+				syncOffscreenLock(ctrl:Get("ESP_OFFSCREEN_POINT") ~= false)
 
-				for i = 1, #LOD_TIERS do
-					local tier      = LOD_TIERS[i]
-					local key       = tier.key
-					local tierFlags = ctrl:Get(key)
-					local hasTable  = type(tierFlags) == "table"
-					createSection(Tabs.ESP, tier.label)
-					for j = 1, #LOD_FEATURES do
-						local feature = LOD_FEATURES[j]
-						local field   = feature.field
-						createToggle(
-							Tabs.ESP,
-							feature.name,
-							key .. "_" .. field,
-							hasTable and tierFlags[field] == true,
-							function(v)
-								setLodFlag(key, field, v)
-							end
-						)
-					end
-				end
+				createDivider(Tabs.ESP, "LOD Tiers")
+				createLodMatrix(Tabs.ESP)
 
 				createSection(Tabs.ESP, "Performance")
-				createToggle(Tabs.ESP, "Occlusion Checking", "ESP_OCCLUSION", false, nil, "Raycast visibility checks to dim or hide occluded targets")
-				createSlider(Tabs.ESP, "Occlusion Frequency", "ESP_OCCLUSION_FREQUENCY", { 1, 20 }, 1, "frames", 4, "Frames between raycast occlusion updates (higher = faster)")
+				local occlusionFreqSlider
+				local function syncOcclusionLock(enabled)
+					setElementLocked(occlusionFreqSlider, not enabled, "Enable Occlusion Checking")
+				end
+				createToggle(Tabs.ESP, "Occlusion Checking", "ESP_OCCLUSION", false, function(v)
+					ctrl:Set("ESP_OCCLUSION", v)
+					syncOcclusionLock(v == true)
+				end, "Raycast visibility checks to dim or hide occluded targets")
+				occlusionFreqSlider = createSlider(Tabs.ESP, "Occlusion Frequency", "ESP_OCCLUSION_FREQUENCY", { 1, 20 }, 1, "frames", 4, "Frames between raycast occlusion updates (higher = faster)")
+				syncOcclusionLock(ctrl:Get("ESP_OCCLUSION") == true)
 			end
+
+			-- System
+			createSidebarSection("System")
+			Tabs.Settings = createTab("Settings")
+
+			createSection(Tabs.Settings, "Interface")
+
+			local themes       = version == 1 and THEMES_V1 or THEMES_V2
+			local defaultTheme = version == 1 and "Default" or "default"
+
+			createDropdown(Tabs.Settings, "Current Theme", "CurrentTheme", themes, defaultTheme, false, function(selected)
+				if type(selected) == "string" and selected ~= "" then
+					if version == 1 then
+						if type(Window.ModifyTheme) == "function" then
+							pcall(Window.ModifyTheme, selected)
+						end
+					elseif type(Window.ChangeTheme) == "function" then
+						pcall(Window.ChangeTheme, Window, selected)
+					end
+				end
+			end)
+
+			local switchLabel = version == 1 and "Switch to Gen2 UI" or "Switch to Gen1 UI"
+			createButtonRow(Tabs.Settings, {
+				{
+					name        = switchLabel,
+					description = "Swap between Rayfield Gen1 and Gen2 without losing controller state",
+					callback    = function()
+						requestUISwitch(version == 1 and 2 or 1)
+					end,
+				},
+				{
+					name        = "Unload AXIOS",
+					description = "Tear down UI, scanners, and controller cleanly",
+					callback    = function()
+						task.defer(unloadAll)
+					end,
+				},
+			})
 
 			if version == 1 then
 				pcall(Rayfield.LoadConfiguration, Rayfield)
@@ -1811,7 +1980,7 @@ local okBoot, bootErr = pcall(function()
 			switchWorkerAlive    = false
 			pendingSwitchVersion = nil
 			if coroutine.status(switchWorkerThread) == "suspended" then
-				pcall(coroutine.resume, switchWorkerThread)
+				coroutine.resume(switchWorkerThread)
 			end
 		end
 	end
