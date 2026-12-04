@@ -829,25 +829,25 @@ local function runSuppressedMultiWrite(entry, limb, fn)
 end
 
 local function rawRestoreBody(entry, limb)
-	if limb.Size ~= entry.OriginalSize then
+	if entry.OriginalSize ~= nil then
 		limb.Size = entry.OriginalSize
 	end
-	if limb.Transparency ~= entry.OriginalTransparency then
+	if entry.OriginalTransparency ~= nil then
 		limb.Transparency = entry.OriginalTransparency
 	end
-	if limb.CanCollide ~= entry.OriginalCanCollide then
+	if entry.OriginalCanCollide ~= nil then
 		limb.CanCollide = entry.OriginalCanCollide
 	end
-	if entry.OriginalCanTouch ~= nil and limb.CanTouch ~= entry.OriginalCanTouch then
+	if entry.OriginalCanTouch ~= nil then
 		limb.CanTouch = entry.OriginalCanTouch
 	end
-	if entry.OriginalCastShadow ~= nil and limb.CastShadow ~= entry.OriginalCastShadow then
+	if entry.OriginalCastShadow ~= nil then
 		limb.CastShadow = entry.OriginalCastShadow
 	end
-	if entry.TargetMassless ~= nil and limb.Massless ~= entry.OriginalMassless then
+	if entry.TargetMassless ~= nil and entry.OriginalMassless ~= nil then
 		limb.Massless = entry.OriginalMassless
 	end
-	if entry.TargetRootPriority ~= nil and limb.RootPriority ~= entry.OriginalRootPriority then
+	if entry.TargetRootPriority ~= nil and entry.OriginalRootPriority ~= nil then
 		limb.RootPriority = entry.OriginalRootPriority
 	end
 end
@@ -1706,6 +1706,9 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 		limbBlocked[targetLimb] = nil
 	end
 	if entry.Limb and entry.Limb ~= targetLimb then
+		if entry.Limb.Parent ~= nil then
+			restoreEntryRawProps(entry, entry.Limb)
+		end
 		limbBlocked[entry.Limb] = nil
 	end
 
@@ -1881,7 +1884,7 @@ function LimbExtender:_syncChams(skipSet)
 	self:_detachAllChams(true)
 end
 
-function LimbExtender:_teardownAllTargets()
+function LimbExtender:_restoreAllCachedLimbs()
 	local list = self._cacheList
 	for i = self._cacheCount, 1, -1 do
 		local entry = list[i]
@@ -1894,6 +1897,10 @@ function LimbExtender:_teardownAllTargets()
 	table.clear(self._cacheIndex)
 	self._cacheCount = 0
 	limbData._active = false
+end
+
+function LimbExtender:_teardownAllTargets()
+	self:_restoreAllCachedLimbs()
 
 	self:_stopAuxQueues()
 	if self._ESP then
@@ -2559,10 +2566,13 @@ function LimbExtender:Set(key, value)
 
 	local kind = meta.kind
 	if kind == "manager" then
+		local prevId = beginElevated()
 		if key == "TARGET_LIMB" then
 			limbData.targetLimbName = value
+			if self._running and self._cacheCount > 0 then
+				self:_restoreAllCachedLimbs()
+			end
 		end
-		local prevId = beginElevated()
 		self._manager:Set(meta.manager, s[key])
 		endElevated(prevId)
 		return
@@ -2645,6 +2655,15 @@ function LimbExtender:SetTargetDead(model, isDead)
 	if self._manager and type(self._manager.SetTargetDead) == "function" then
 		local prevId = beginElevated()
 		self._manager:SetTargetDead(model, isDead)
+		endElevated(prevId)
+	end
+end
+
+function LimbExtender:ReevaluateNPC(model)
+	if self._destroyed then return end
+	if self._manager and type(self._manager.ReevaluateNPC) == "function" then
+		local prevId = beginElevated()
+		self._manager:ReevaluateNPC(model)
 		endElevated(prevId)
 	end
 end
