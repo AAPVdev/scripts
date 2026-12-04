@@ -1,4 +1,6 @@
-local cloneref = type(cloneref) == "function" and cloneref or function(obj) return obj end
+local cloneref  = type(cloneref) == "function" and cloneref or function(obj) return obj end
+local globalEnv = type(getgenv) == "function" and getgenv() or _G
+local util      = globalEnv.limbExtenderData.util
 
 -- Services
 local CoreGui   = cloneref(game:GetService("CoreGui"))
@@ -13,17 +15,6 @@ local MAX_POOL_SIZE         = 32
 local BUDGET_POLL_INTERVAL  = 0.15
 local BUDGET_MIN_STEP_DT    = 0.08
 local SCREEN_MARGIN_FRAC    = 0.15
-
-local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
-local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
-
-local ROOT_NAMES = {
-	"HumanoidRootPart",
-	"Root",
-	"UpperTorso",
-	"Torso",
-	"Head",
-}
 
 local DEFAULT_KEYS = { "FillColor", "OutlineColor", "FillTransparency", "OutlineTransparency" }
 
@@ -218,16 +209,6 @@ local function releaseHighlight(highlight)
 	end
 end
 
-local function disconnectList(conns)
-	if not conns then return end
-	for i = 1, #conns do
-		local conn = conns[i]
-		if conn and conn.Connected then
-			conn:Disconnect()
-		end
-	end
-end
-
 local function getBestSource(sources)
 	local best    = nil
 	local bestKey = nil
@@ -247,17 +228,10 @@ local function resolveModelRootPos(model, data)
 	if root and root.Parent ~= nil and (root.Parent == model or root:IsDescendantOf(model)) then
 		return root.Position
 	end
-	local primary = model.PrimaryPart
-	if primary and primary.Parent ~= nil and primary:IsA("BasePart") then
-		data.cachedRoot = primary
-		return primary.Position
-	end
-	for i = 1, #ROOT_NAMES do
-		local p = model:FindFirstChild(ROOT_NAMES[i])
-		if p and p:IsA("BasePart") then
-			data.cachedRoot = p
-			return p.Position
-		end
+	root = util.ResolveCharacterRoot(model, false)
+	if root then
+		data.cachedRoot = root
+		return root.Position
 	end
 	data.cachedRoot = nil
 	local cf = model:GetPivot()
@@ -465,7 +439,7 @@ local function teardownEntry(character, data, deferBudget)
 	data.sourceCount  = 0
 	data.singleSource = nil
 	data.singleKey    = nil
-	disconnectList(data.connections)
+	util.DisconnectList(data.connections)
 	removeEntryFromList(data)
 	activeHighlights[character] = nil
 
@@ -550,16 +524,7 @@ function Chams.StepBudget(originPos, force)
 		local vpY     = vp.Y
 		halfWX        = vpX * 0.5
 		halfHY        = vpY * 0.5
-		local fov     = cam.FieldOfView or 70
-		local fovMode = cam.FieldOfViewMode
-		local halfTan = math.tan(math.rad(math.clamp(fov, 1, 179) * 0.5))
-		local refAxis = vpY
-		if fovMode == FOV_DIAGONAL then
-			refAxis = math.sqrt(vpX * vpX + vpY * vpY)
-		elseif fovMode == FOV_MAX_AXIS then
-			refAxis = math.max(vpX, vpY)
-		end
-		focal = halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
+		focal        = util.ComputeFocalLength(vpX, vpY, cam.FieldOfView, cam.FieldOfViewMode)
 		local marginX = vpX * SCREEN_MARGIN_FRAC
 		local marginY = vpY * SCREEN_MARGIN_FRAC
 		minSX, maxSX = -marginX, vpX + marginX
@@ -858,7 +823,7 @@ function Chams.ClearAllHighlights()
 			data.highlight = nil
 		end
 		table.clear(data.sources)
-		disconnectList(data.connections)
+		util.DisconnectList(data.connections)
 	end
 	table.clear(entryList)
 	table.clear(inBudgetList)
