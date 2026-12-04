@@ -1672,7 +1672,8 @@ local okBoot, bootErr = pcall(function()
 			end, nil, "Choose how NPCs are detected: Humanoid Only, Smart heuristics, or All models in explicit NPC Directories")
 
 			createSection(Tabs.NPCs, "Directories")
-			local selectedNpcDirs = {}
+			local knownNpcDirs   = {}
+			local syncingNpcDirs = false
 
 			local function getStringDirectories()
 				local raw = type(ctrl.GetDirectories) == "function" and ctrl:GetDirectories() or {}
@@ -1685,40 +1686,73 @@ local okBoot, bootErr = pcall(function()
 				return out
 			end
 
-			local function formatActiveDirs(dirs)
-				if #dirs == 0 then
-					return "Workspace (fallback)"
+			local function addKnownNpcDir(dir)
+				if type(dir) == "string" and dir ~= "" and not table.find(knownNpcDirs, dir) then
+					knownNpcDirs[#knownNpcDirs + 1] = dir
 				end
-				return table.concat(dirs, ", ")
 			end
 
 			local initialNpcDirs = getStringDirectories()
-			local npcDirStatus   = createParagraph(Tabs.NPCs, "Active Directories", formatActiveDirs(initialNpcDirs))
-
-			local function syncNpcDirUI(clearSelection)
-				local dirs = getStringDirectories()
-				if clearSelection then
-					table.clear(selectedNpcDirs)
-				end
-				safeRefreshDropdown(uiLE.npcDirsDropdown, dirs, NO_DIRS_PLACEHOLDER, clearSelection)
-				if npcDirStatus and type(npcDirStatus.Set) == "function" then
-					local text = formatActiveDirs(dirs)
-					if version == 1 then
-						pcall(npcDirStatus.Set, npcDirStatus, { Title = "Active Directories", Content = text })
-					else
-						local ok = pcall(npcDirStatus.Set, npcDirStatus, { name = "Active Directories", text = text })
-						if not ok then
-							pcall(npcDirStatus.Set, npcDirStatus, text)
-						end
-					end
-				end
+			for i = 1, #initialNpcDirs do
+				addKnownNpcDir(initialNpcDirs[i])
 			end
 
-			local npcDirOptions = #initialNpcDirs > 0 and initialNpcDirs or { NO_DIRS_PLACEHOLDER }
+			local function syncNpcDirDropdown()
+				if not uiLE.npcDirsDropdown then return end
+				local active = getStringDirectories()
+				for i = 1, #active do
+					addKnownNpcDir(active[i])
+				end
+				local opts = (#knownNpcDirs > 0) and knownNpcDirs or { NO_DIRS_PLACEHOLDER }
+				local sel  = (#active > 0) and active or { NO_DIRS_PLACEHOLDER }
+
+				syncingNpcDirs = true
+				pcall(uiLE.npcDirsDropdown.Refresh, uiLE.npcDirsDropdown, opts)
+				if type(uiLE.npcDirsDropdown.Set) == "function" then
+					pcall(uiLE.npcDirsDropdown.Set, uiLE.npcDirsDropdown, sel)
+				end
+				syncingNpcDirs = false
+			end
+
+			local npcDirOptions = #knownNpcDirs > 0 and knownNpcDirs or { NO_DIRS_PLACEHOLDER }
+			local npcDirDefault = #initialNpcDirs > 0 and initialNpcDirs or { NO_DIRS_PLACEHOLDER }
 			uiLE.npcDirsDropdown = createDropdown(Tabs.NPCs, "NPC Directories", nil,
-				npcDirOptions, {}, true, function(selected)
-					selectedNpcDirs = type(selected) == "table" and selected or {}
-				end, NO_DIRS_PLACEHOLDER)
+				npcDirOptions, npcDirDefault, true, function(selected)
+					if syncingNpcDirs then return end
+					local chosen = type(selected) == "table" and selected or {}
+					local chosenSet = {}
+					for i = 1, #chosen do
+						chosenSet[chosen[i]] = true
+					end
+
+					local current = getStringDirectories()
+					local currentSet = {}
+					for i = 1, #current do
+						currentSet[current[i]] = true
+					end
+
+					if type(ctrl.RemoveDirectory) == "function" then
+						for i = 1, #current do
+							if not chosenSet[current[i]] then
+								ctrl:RemoveDirectory(current[i])
+							end
+						end
+					end
+
+					if type(ctrl.AddDirectory) == "function" then
+						for i = 1, #chosen do
+							if not currentSet[chosen[i]] then
+								ctrl:AddDirectory(chosen[i])
+							end
+						end
+					end
+
+					if #chosen == 0 and #knownNpcDirs == 0 and type(uiLE.npcDirsDropdown.Set) == "function" then
+						syncingNpcDirs = true
+						pcall(uiLE.npcDirsDropdown.Set, uiLE.npcDirsDropdown, { NO_DIRS_PLACEHOLDER })
+						syncingNpcDirs = false
+					end
+				end, NO_DIRS_PLACEHOLDER, "Checked folders are actively scanned; uncheck all for workspace fallback")
 
 			local addNpcDirInput
 			local clearingNpcDirInput = false
@@ -1742,12 +1776,13 @@ local okBoot, bootErr = pcall(function()
 				local current = getStringDirectories()
 				if table.find(current, norm) then
 					clearAddNpcDirInput()
-					notifyActiveUI("NPC Directory", "Already in list: " .. norm, 3, true)
+					notifyActiveUI("NPC Directory", "Already active: " .. norm, 3, true)
 					return
 				end
 				if type(ctrl.AddDirectory) == "function" then
+					addKnownNpcDir(norm)
 					ctrl:AddDirectory(norm)
-					syncNpcDirUI(true)
+					syncNpcDirDropdown()
 					clearAddNpcDirInput()
 					notifyActiveUI("NPC Directory", "Added " .. norm, 3, true)
 				end
@@ -1756,36 +1791,46 @@ local okBoot, bootErr = pcall(function()
 			createButtonRow(Tabs.NPCs, {
 				{
 					name        = "Remove Selected Directories",
-					description = "Remove checked folders from NPC scan list",
+					description = "Delete checked folders from the NPC directory list",
 					callback    = function()
-						if type(ctrl.RemoveDirectory) ~= "function" then return end
-						if #selectedNpcDirs == 0 then
-							notifyActiveUI("NPC Directory", "Select one or more directories first", 3, true)
+						local active = getStringDirectories()
+						if #active == 0 then
+							notifyActiveUI("NPC Directory", "No active directories selected to remove", 3, true)
 							return
 						end
-						local count = #selectedNpcDirs
-						for i = 1, count do
-							ctrl:RemoveDirectory(selectedNpcDirs[i])
+						local removeSet = {}
+						for i = 1, #active do
+							removeSet[active[i]] = true
+							if type(ctrl.RemoveDirectory) == "function" then
+								ctrl:RemoveDirectory(active[i])
+							end
 						end
-						syncNpcDirUI(true)
-						notifyActiveUI("NPC Directory", "Removed " .. tostring(count) .. " directory(s)", 3, true)
+						for i = #knownNpcDirs, 1, -1 do
+							if removeSet[knownNpcDirs[i]] then
+								table.remove(knownNpcDirs, i)
+							end
+						end
+						syncNpcDirDropdown()
+						notifyActiveUI("NPC Directory", "Removed " .. tostring(#active) .. " directory(s)", 3, true)
 					end,
 				},
 				{
 					name        = "Clear Custom Directories",
 					description = "Reset NPC scan list back to workspace fallback",
 					callback    = function()
-						if type(ctrl.RemoveDirectory) ~= "function" then return end
 						local dirs = getStringDirectories()
-						if #dirs == 0 then
-							syncNpcDirUI(true)
+						if #dirs == 0 and #knownNpcDirs == 0 then
+							syncNpcDirDropdown()
 							notifyActiveUI("NPC Directory", "No custom directories to clear", 3, true)
 							return
 						end
-						for i = 1, #dirs do
-							ctrl:RemoveDirectory(dirs[i])
+						if type(ctrl.RemoveDirectory) == "function" then
+							for i = 1, #dirs do
+								ctrl:RemoveDirectory(dirs[i])
+							end
 						end
-						syncNpcDirUI(true)
+						table.clear(knownNpcDirs)
+						syncNpcDirDropdown()
 						notifyActiveUI("NPC Directory", "Cleared custom NPC directories", 3, true)
 					end,
 				},
