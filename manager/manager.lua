@@ -11,13 +11,8 @@ local LIMB_REFRESH_SYNC_CAP   = 24
 local DESC_SCAN_SLICE         = 250
 local DEAD_STATE              = Enum.HumanoidStateType.Dead
 
-local ROOT_PART_NAMES = {
-	"HumanoidRootPart",
-	"Root",
-	"UpperTorso",
-	"Torso",
-	"Head",
-}
+local globalEnv = type(getgenv) == "function" and getgenv() or _G
+local util      = globalEnv.limbExtenderData and globalEnv.limbExtenderData.util
 
 local NON_CONTAINER_CLASSES = {
 	Part            = true,
@@ -72,20 +67,8 @@ local function isParented(inst)
 	return inst ~= nil and inst.Parent ~= nil
 end
 
-local function resolveCharacterRoot(model)
-	if not model or not model:IsA("Model") then return nil end
-	local primary = model.PrimaryPart
-	if primary and primary.Parent ~= nil and primary:IsA("BasePart") and primary:IsDescendantOf(model) then
-		return primary
-	end
-	for i = 1, #ROOT_PART_NAMES do
-		local part = model:FindFirstChild(ROOT_PART_NAMES[i])
-		if part and part:IsA("BasePart") then
-			return part
-		end
-	end
-	return model:FindFirstChildWhichIsA("BasePart", true)
-end
+local resolveCharacterRoot = util.ResolveCharacterRoot
+local isEmptyList          = util.IsEmptyList
 
 local function normalizeNPCDetectionMode(mode)
 	if mode == "Smart" or mode == "All" then
@@ -204,7 +187,6 @@ local DEFAULTS = {
 	FORCEFIELD_CHECK       = false,
 	STOP_TRACKING_ON_DEATH = true,
 	DEATH_DETECT_METHOD    = "Health",
-	NPC_REQUIRE_HUMANOID   = true,
 	NPC_DETECTION_MODE     = "Humanoid",
 	CUSTOM_HEALTH_CHECK    = nil,
 	CUSTOM_DEATH_EVENTS    = false,
@@ -213,9 +195,6 @@ local DEFAULTS = {
 	ON_TARGET_REVIVED      = nil,
 
 	NPC_SPAWN_WAIT_TIMEOUT = 5,
-	WARN_ON_CALLBACK_ERROR = false,
-	ON_CALLBACK_ERROR      = nil,
-	REQUIRE_ANCHOR         = true,
 
 	GET_PLAYER_FROM_CHARACTER = nil,
 	CUSTOM_CHARACTER_SYSTEM   = false,
@@ -223,12 +202,8 @@ local DEFAULTS = {
 	TEAM_MODE            = "none",
 	TEAM_WHITELIST       = nil,
 	TEAM_BLACKLIST       = nil,
-	TEAM_CUSTOM_CHECK    = nil,
 	PLAYER_WHITELIST     = nil,
 	PLAYER_BLACKLIST     = nil,
-	NAME_PATTERN         = nil,
-	DISPLAY_NAME_PATTERN = nil,
-	PLAYER_FILTER        = nil,
 }
 
 local FILTER_TABLE_KEYS = {
@@ -283,10 +258,6 @@ local function sanitizeDirectoryList(list)
 	return out
 end
 
-local function isEmptyList(t)
-	return t == nil or (type(t) == "table" and #t == 0)
-end
-
 local function areListsEqual(a, b)
 	if a == b then return true end
 	if isEmptyList(a) and isEmptyList(b) then return true end
@@ -320,11 +291,6 @@ local function mergeSettings(user)
 	end
 
 	s.NPC_DETECTION_MODE = normalizeNPCDetectionMode(s.NPC_DETECTION_MODE)
-	if type(user) == "table" and user.NPC_REQUIRE_HUMANOID == false and user.NPC_DETECTION_MODE == nil then
-		s.NPC_DETECTION_MODE = "Smart"
-	elseif s.NPC_DETECTION_MODE ~= "Humanoid" then
-		s.NPC_REQUIRE_HUMANOID = false
-	end
 
 	return s
 end
@@ -811,35 +777,22 @@ function TargetEntry:_refreshStream()
 		return
 	end
 
-	if self._manager._settings.REQUIRE_ANCHOR ~= false then
-		local currentAnchor = self._anchor
-		if currentAnchor and currentAnchor.Parent ~= nil and (currentAnchor.Parent == model or currentAnchor:IsDescendantOf(model)) then
-			self:_disconnectWaitSignals()
-			self:_setReady(true)
-			return
-		end
-
-		local anchor = resolveCharacterRoot(model)
-		if anchor then
-			self:_disconnectWaitSignals()
-			self:_bindAnchor(anchor)
-			self:_setReady(true)
-		else
-			self:_bindAnchor(nil)
-			self:_ensureWaitSignals()
-			self:_setReady(false)
-		end
-	else
-		self:_bindAnchor(nil)
+	local currentAnchor = self._anchor
+	if currentAnchor and currentAnchor.Parent ~= nil and (currentAnchor.Parent == model or currentAnchor:IsDescendantOf(model)) then
 		self:_disconnectWaitSignals()
 		self:_setReady(true)
+		return
 	end
-end
 
-function TargetEntry:SetRequireAnchor()
-	if self._destroyed then return end
-	if self._eligible and self._ancestryConn then
-		self:_refreshStream()
+	local anchor = resolveCharacterRoot(model)
+	if anchor then
+		self:_disconnectWaitSignals()
+		self:_bindAnchor(anchor)
+		self:_setReady(true)
+	else
+		self:_bindAnchor(nil)
+		self:_ensureWaitSignals()
+		self:_setReady(false)
 	end
 end
 
@@ -1307,17 +1260,7 @@ Manager.__index = Manager
 
 function Manager:_fireCallback(name, cb, ...)
 	if type(cb) ~= "function" then return true end
-	local ok, err = pcall(cb, ...)
-	if not ok then
-		if self._settings.WARN_ON_CALLBACK_ERROR then
-			warn(string.format("[Manager] Error in %s callback: %s", name, tostring(err)))
-		end
-		local errCb = self._settings.ON_CALLBACK_ERROR
-		if type(errCb) == "function" then
-			pcall(errCb, name, err)
-		end
-	end
-	return ok
+	return (pcall(cb, ...))
 end
 
 function Manager:_recompileFilters()
@@ -1345,19 +1288,6 @@ function Manager:_evaluatePlayerFilter(player)
 		end
 	end
 
-	if s.NAME_PATTERN then
-		local ok, matched = pcall(string.match, player.Name, s.NAME_PATTERN)
-		if not ok or not matched then return false end
-	end
-	if s.DISPLAY_NAME_PATTERN then
-		local ok, matched = pcall(string.match, player.DisplayName, s.DISPLAY_NAME_PATTERN)
-		if not ok or not matched then return false end
-	end
-	if s.PLAYER_FILTER then
-		local ok, result = pcall(s.PLAYER_FILTER, player)
-		if not ok or not result then return false end
-	end
-
 	local mode = s.TEAM_MODE
 	if mode == "none" then
 		return true
@@ -1383,13 +1313,6 @@ function Manager:_evaluatePlayerFilter(player)
 		local tbl = self._compiledTeamBlacklist
 		if not tbl then return true end
 		return not matchCompiledTeam(tbl, otherTeam)
-	elseif mode == "custom" then
-		local customCheck = s.TEAM_CUSTOM_CHECK
-		if type(customCheck) == "function" then
-			local ok, result = pcall(customCheck, localTeam, otherTeam)
-			return (ok and result) and true or false
-		end
-		return false
 	end
 
 	return true
@@ -1462,7 +1385,7 @@ function Manager.new(userSettings)
 end
 
 function Manager:_isHumanoidRequired()
-	return self._settings.NPC_REQUIRE_HUMANOID ~= false and self._settings.NPC_DETECTION_MODE == "Humanoid"
+	return self._settings.NPC_DETECTION_MODE == "Humanoid"
 end
 
 function Manager:_getTargetLimbFirstSeg()
@@ -1543,6 +1466,7 @@ function Manager:_bindLocalPlayerSignals()
 		self:_emitReferenceCharIfChanged()
 	else
 		self._localConns:Connect(Players:GetPropertyChangedSignal("LocalPlayer"), function()
+			localPlayer = Players.LocalPlayer
 			if not self._destroyed then
 				self:_bindLocalPlayerSignals()
 				if self._running and self._playerConnsStarted then
@@ -2380,17 +2304,13 @@ function Manager:_refreshAllLimbObservers()
 	end)
 end
 
-function Manager:_refreshAllRequireAnchor()
-	for _, slot in self._playerTable do
-		if self._destroyed or not self._running then return end
-		if slot._entry then
-			slot._entry:SetRequireAnchor()
+function Manager:_rescanAllNPCDirectories()
+	local mode = self._settings.NPC_DETECTION_MODE
+	local gen  = self._generation
+	for dir, uid in self._dirUidMap do
+		if isLiveInstance(dir) and (dir ~= Workspace or mode == "Smart" or type(self._settings.NPC_FILTER) == "function") then
+			self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
 		end
-	end
-
-	for _, entry in self._npcSet do
-		if self._destroyed or not self._running then return end
-		entry:SetRequireAnchor()
 	end
 end
 
@@ -2796,19 +2716,12 @@ function Manager:Set(key, value)
 		self._settings[key] = cleanDirs
 	elseif key == "NPC_DETECTION_MODE" then
 		local norm = normalizeNPCDetectionMode(value)
-		local reqHum = (norm == "Humanoid")
-		if self._settings[key] == norm and self._settings.NPC_REQUIRE_HUMANOID == reqHum then return end
+		if self._settings[key] == norm then return end
 		self._settings[key] = norm
-		self._settings.NPC_REQUIRE_HUMANOID = reqHum
 		if self._running and self._npcConnsStarted then
 			self:_rescanNPCFilter()
 			if norm ~= "Humanoid" then
-				local gen = self._generation
-				for dir, uid in self._dirUidMap do
-					if isLiveInstance(dir) and (dir ~= Workspace or norm == "Smart" or type(self._settings.NPC_FILTER) == "function") then
-						self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
-					end
-				end
+				self:_rescanAllNPCDirectories()
 			end
 		end
 		return
@@ -2834,35 +2747,6 @@ function Manager:Set(key, value)
 		or key == "CUSTOM_DEATH_EVENTS" then
 		if self._running then
 			self:_refreshAllTargetGuards()
-		end
-		return
-	end
-
-	if key == "NPC_REQUIRE_HUMANOID" then
-		if value == false and self._settings.NPC_DETECTION_MODE == "Humanoid" then
-			self._settings.NPC_DETECTION_MODE = "Smart"
-		elseif value ~= false then
-			self._settings.NPC_DETECTION_MODE = "Humanoid"
-		end
-		if self._running and self._npcConnsStarted then
-			if value == false then
-				local mode = self._settings.NPC_DETECTION_MODE
-				local gen  = self._generation
-				for dir, uid in self._dirUidMap do
-					if isLiveInstance(dir) and (dir ~= Workspace or mode == "Smart" or type(self._settings.NPC_FILTER) == "function") then
-						self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
-					end
-				end
-			else
-				self:_rescanNPCFilter()
-			end
-		end
-		return
-	end
-
-	if key == "REQUIRE_ANCHOR" then
-		if self._running then
-			self:_refreshAllRequireAnchor()
 		end
 		return
 	end
@@ -2917,8 +2801,6 @@ function Manager:Set(key, value)
 	end
 
 	if key == "TEAM_MODE" or key == "TEAM_WHITELIST" or key == "TEAM_BLACKLIST"
-		or key == "TEAM_CUSTOM_CHECK" or key == "NAME_PATTERN"
-		or key == "DISPLAY_NAME_PATTERN" or key == "PLAYER_FILTER"
 		or key == "PLAYER_WHITELIST" or key == "PLAYER_BLACKLIST" then
 		if self._running then
 			for _, pd in self._playerTable do
@@ -2932,13 +2814,7 @@ function Manager:Set(key, value)
 	if key == "NPC_FILTER" then
 		self:_rescanNPCFilter()
 		if self._running and self._npcConnsStarted and not self:_isHumanoidRequired() then
-			local mode = self._settings.NPC_DETECTION_MODE
-			local gen  = self._generation
-			for dir, uid in self._dirUidMap do
-				if isLiveInstance(dir) and (dir ~= Workspace or mode == "Smart" or type(value) == "function") then
-					self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
-				end
-			end
+			self:_rescanAllNPCDirectories()
 		end
 		return
 	end
@@ -3088,18 +2964,6 @@ setmetatable(Manager, {
 		return Manager.new(userSettings)
 	end,
 })
-
--- Connections / Init
-if not localPlayer then
-	local conn
-	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
-		localPlayer = Players.LocalPlayer
-		if localPlayer and conn then
-			conn:Disconnect()
-			conn = nil
-		end
-	end)
-end
 
 return {
 	Manager                = Manager,
