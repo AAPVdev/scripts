@@ -127,6 +127,7 @@ local NON_HRP_ROOT_PRIORITY    = -127
 local DIST_MAX_PAD             = 5
 local DIST_MIN_FACTOR          = 0.1
 local MIN_LIMB_AXIS            = 0.05
+local CONN_RECHECK_INTERVAL    = 1.0
 
 local READ_SPECIAL_COM      = 3
 
@@ -141,7 +142,6 @@ local ROOT_PART_NAMES = {
 local LIMB_PROPS = {
 	Size                 = { writable = true,  staticWatch = false, valType = "Vector3" },
 	Transparency         = { writable = true,  staticWatch = true,  valType = "number"  },
-	CanCollide           = { writable = true,  staticWatch = true,  valType = "boolean" },
 	CanTouch             = { writable = true,  staticWatch = true,  valType = "boolean" },
 	CastShadow           = { writable = true,  staticWatch = true,  valType = "boolean" },
 	Massless             = { writable = true,  staticWatch = true,  valType = "boolean" },
@@ -155,7 +155,6 @@ local LIMB_PROPS = {
 local PROP_ALIASES = {
 	size                 = "Size",
 	transparency         = "Transparency",
-	canCollide           = "CanCollide",
 	canTouch             = "CanTouch",
 	castShadow           = "CastShadow",
 	massless             = "Massless",
@@ -283,7 +282,6 @@ local SCHEMA = {
 	TARGET_LIMB                = { default = "Head",       kind = "manager",  manager = "TARGET_LIMB" },
 	LIMB_SIZE                  = { default = 15,           kind = "cosmetic" },
 	LIMB_TRANSPARENCY          = { default = 0.7,          kind = "cosmetic" },
-	LIMB_CAN_COLLIDE           = { default = false,        kind = "cosmetic" },
 	LIMB_CAN_TOUCH             = { default = false,        kind = "cosmetic" },
 	FORCEFIELD_CHECK           = { default = false,        kind = "manager",  manager = "FORCEFIELD_CHECK" },
 	STOP_TRACKING_ON_DEATH     = { default = true,         kind = "manager",  manager = "STOP_TRACKING_ON_DEATH" },
@@ -646,26 +644,36 @@ local function getRealPropSig(entry, limb, prop)
 	return sig
 end
 
-local function collectTempDisabled(realSignal, bucket, tempSet)
+local function collectTempDisabled(realSignal, bucket, tempSet, emptyAt, now)
 	if not realSignal then return bucket end
+	if emptyAt and emptyAt[realSignal] and (now - emptyAt[realSignal]) < CONN_RECHECK_INTERVAL then
+		return bucket
+	end
 	local conns = getconnections(realSignal)
+	local foundExternal = false
 	for i = 1, #conns do
 		local conn = conns[i]
-		if conn.Enabled and conn.ForeignState ~= true and conn.LuaConnection ~= false then
+		if conn.ForeignState ~= true and conn.LuaConnection ~= false then
 			local fn = conn.Function
 			if not (fn and ownWatchCallbacks[fn]) then
-				pcall(conn.Disable, conn)
+				foundExternal = true
 				if conn.Enabled then
-					pcall(conn.Disconnect, conn)
-				else
-					if not bucket then bucket = {} end
-					bucket[#bucket + 1] = conn
-					if tempSet then
-						tempSet[conn] = true
+					pcall(conn.Disable, conn)
+					if conn.Enabled then
+						pcall(conn.Disconnect, conn)
+					else
+						if not bucket then bucket = {} end
+						bucket[#bucket + 1] = conn
+						if tempSet then
+							tempSet[conn] = true
+						end
 					end
 				end
 			end
 		end
+	end
+	if emptyAt then
+		emptyAt[realSignal] = foundExternal and nil or now
 	end
 	return bucket
 end
@@ -677,15 +685,21 @@ local function beginSuppressedWrite(entry, limb, propName)
 		tempSet = setmetatable({}, { __mode = "k" })
 		entry._tempDisabledSet = tempSet
 	end
+	local emptyAt = entry._connEmptyAt
+	if not emptyAt then
+		emptyAt = setmetatable({}, { __mode = "k" })
+		entry._connEmptyAt = emptyAt
+	end
+	local now = os.clock()
 
-	local bucket = collectTempDisabled(entry._realChangedSig, nil, tempSet)
+	local bucket = collectTempDisabled(entry._realChangedSig, nil, tempSet, emptyAt, now)
 	if not propName then
 		for i = 1, #SWEPT_BLOCKED_PROPS do
-			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket, tempSet)
+			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket, tempSet, emptyAt, now)
 		end
 	elseif spoofWriteKeys[propName] then
 		local canon = PROP_ALIASES[propName] or propName
-		bucket = collectTempDisabled(getRealPropSig(entry, limb, canon), bucket, tempSet)
+		bucket = collectTempDisabled(getRealPropSig(entry, limb, canon), bucket, tempSet, emptyAt, now)
 	end
 	return bucket, tempSet
 end
@@ -738,9 +752,6 @@ local function rawRestoreBody(entry, limb)
 	if entry.OriginalTransparency ~= nil then
 		limb.Transparency = entry.OriginalTransparency
 	end
-	if entry.OriginalCanCollide ~= nil then
-		limb.CanCollide = entry.OriginalCanCollide
-	end
 	if entry.OriginalCanTouch ~= nil then
 		limb.CanTouch = entry.OriginalCanTouch
 	end
@@ -763,6 +774,7 @@ local function cleanupEntrySignals(entry)
 	entry._realChangedSig  = nil
 	entry._realPropSigs    = nil
 	entry._tempDisabledSet = nil
+	entry._connEmptyAt     = nil
 end
 
 limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
@@ -826,6 +838,7 @@ local function fireSignalConnections(realSignal, tempSet, ...)
 end
 
 local applySpoofedWriteSignals = hideStackFn(function(limb, data, canon)
+	data._connEmptyAt = nil
 	local tempSet = data._tempDisabledSet
 	fireSignalConnections(getRealPropSig(data, limb, canon), tempSet)
 	fireSignalConnections(data._realChangedSig, tempSet, canon)
@@ -1014,7 +1027,6 @@ local function applyEntryTargets(entry, newVec, isHRP, settings)
 	entry.BaseTargetSize     = newVec
 	entry.TargetSize         = newVec
 	entry.TargetTransparency = settings.LIMB_TRANSPARENCY
-	entry.TargetCanCollide   = settings.LIMB_CAN_COLLIDE
 	entry.TargetCanTouch     = settings.LIMB_CAN_TOUCH == true
 	entry.TargetCastShadow   = false
 	if isHRP then
@@ -1111,6 +1123,7 @@ local function setupLimbWatchdog(entry, limb, settings)
 		entry._realChangedSig = sig
 	end
 
+	local lastWatchWrite = {}
 	local cb = function(propName)
 		if entry._internalWrite or not limb.Parent then return end
 		local targetField = WATCH_PROP_TO_TARGET[propName]
@@ -1123,12 +1136,21 @@ local function setupLimbWatchdog(entry, limb, settings)
 		end
 		local target = entry[targetField]
 		if target ~= nil and limb[propName] ~= target then
-			local prevId = beginElevated()
-			setLimbPropSuppressed(entry, limb, propName, target)
+			local now  = os.clock()
+			local prev = lastWatchWrite[propName]
+			lastWatchWrite[propName] = now
+			if prev and (now - prev) < 0.1 then
+				entry._internalWrite = true
+				limb[propName]       = target
+				entry._internalWrite = false
+			else
+				local prevId = beginElevated()
+				setLimbPropSuppressed(entry, limb, propName, target)
+				endElevated(prevId)
+			end
 			if propName == "Size" then
 				entry._appliedSize = target
 			end
-			endElevated(prevId)
 		end
 	end
 	ownWatchCallbacks[cb] = true
@@ -1164,7 +1186,6 @@ function LimbExtender:_saveEntryData(char, limb)
 			Limb                         = false,
 			OriginalSize                 = false,
 			OriginalTransparency         = false,
-			OriginalCanCollide           = false,
 			OriginalCanTouch             = false,
 			OriginalCastShadow           = false,
 			OriginalMassless             = false,
@@ -1177,7 +1198,6 @@ function LimbExtender:_saveEntryData(char, limb)
 			BaseTargetSize               = false,
 			TargetSize                   = false,
 			TargetTransparency           = false,
-			TargetCanCollide             = false,
 			TargetCanTouch               = false,
 			TargetCastShadow             = false,
 			TargetMassless               = nil,
@@ -1195,6 +1215,7 @@ function LimbExtender:_saveEntryData(char, limb)
 			_realChangedSig              = false,
 			_realPropSigs                = nil,
 			_tempDisabledSet             = nil,
+			_connEmptyAt                 = nil,
 		}
 		cache[char] = entry
 		local count = self._cacheCount + 1
@@ -1208,7 +1229,6 @@ function LimbExtender:_saveEntryData(char, limb)
 	entry.Limb                 = limb
 	entry.OriginalSize         = limb.Size
 	entry.OriginalTransparency = limb.Transparency
-	entry.OriginalCanCollide   = limb.CanCollide
 	entry.OriginalCanTouch     = limb.CanTouch
 	entry.OriginalCastShadow   = limb.CastShadow
 	entry.OriginalMassless     = limb.Massless
@@ -1295,9 +1315,6 @@ local function rawApplyTargetsBody(entry, limb)
 	end
 	if limb.Transparency ~= entry.TargetTransparency then
 		limb.Transparency = entry.TargetTransparency
-	end
-	if limb.CanCollide ~= entry.TargetCanCollide then
-		limb.CanCollide = entry.TargetCanCollide
 	end
 	if limb.CanTouch ~= entry.TargetCanTouch then
 		limb.CanTouch = entry.TargetCanTouch
