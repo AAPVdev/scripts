@@ -17,6 +17,8 @@ limbData.ownWatchCallbacks     = limbData.ownWatchCallbacks     or setmetatable(
 limbData._spoofReadKeys        = limbData._spoofReadKeys        or {}
 limbData._spoofWriteKeys       = limbData._spoofWriteKeys       or {}
 limbData._spoofFirstByte       = limbData._spoofFirstByte       or {}
+limbData._readNegCount         = limbData._readNegCount         or 0
+limbData._writeNegCount        = limbData._writeNegCount        or 0
 limbData._gameScriptFns        = limbData._gameScriptFns        or {}
 limbData.chamsIdCounter        = limbData.chamsIdCounter        or 0
 limbData._hooksV2Installed     = limbData._hooksV2Installed     or false
@@ -197,6 +199,8 @@ local spoofFirstByte       = limbData._spoofFirstByte
 table.clear(spoofReadKeys)
 table.clear(spoofWriteKeys)
 table.clear(spoofFirstByte)
+limbData._readNegCount  = 0
+limbData._writeNegCount = 0
 
 for prop, info in LIMB_PROPS do
 	local origField = "Original" .. prop
@@ -229,6 +233,23 @@ for k in spoofReadKeys do
 	end
 end
 
+local HOT_NON_SPOOF_KEYS = {
+	"CFrame", "Position", "Parent", "Name", "ClassName",
+	"AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity",
+	"CanCollide", "Anchored", "Color", "BrickColor", "Material",
+	"Orientation", "Rotation", "Changed", "GetPropertyChangedSignal",
+	"IsA", "FindFirstChild", "IsDescendantOf", "GetAttribute",
+}
+for i = 1, #HOT_NON_SPOOF_KEYS do
+	local k = HOT_NON_SPOOF_KEYS[i]
+	if spoofReadKeys[k] == nil then
+		spoofReadKeys[k] = false
+	end
+	if spoofWriteKeys[k] == nil then
+		spoofWriteKeys[k] = false
+	end
+end
+
 local function normalizeSpoofKey(key)
 	if type(key) == "string" and spoofFirstByte[string.byte(key, 1)] then
 		local nulPos = string.find(key, "\0", 1, true)
@@ -239,33 +260,45 @@ local function normalizeSpoofKey(key)
 	return key
 end
 
-local function isValidPropValue(canonProp, value)
-	local info = LIMB_PROPS[canonProp]
-	if not info then return false end
-	local expected = info.valType
-	if expected == "Vector3" then
-		return typeof(value) == "Vector3"
-	elseif expected == "boolean" then
-		return type(value) == "boolean"
-	elseif expected == "number" then
-		return type(value) == "number" and value == value
-	elseif expected == "int8" then
-		return type(value) == "number" and value == value and value >= -127 and value <= 127
-	end
-	return false
-end
-
-local function sanitizePropValue(canonProp, value)
-	if canonProp == "Size" then
-		return Vector3.new(
+local PROP_VALIDATORS = {
+	Vector3 = function(value)
+		if typeof(value) ~= "Vector3" then return false, nil end
+		return true, Vector3.new(
 			math.max(0.001, value.X),
 			math.max(0.001, value.Y),
 			math.max(0.001, value.Z)
 		)
-	elseif canonProp == "RootPriority" then
-		return value >= 0 and math.floor(value) or math.ceil(value)
+	end,
+	boolean = function(value)
+		if type(value) ~= "boolean" then return false, nil end
+		return true, value
+	end,
+	number = function(value)
+		if type(value) ~= "number" or value ~= value then return false, nil end
+		return true, value
+	end,
+	int8 = function(value)
+		if type(value) ~= "number" or value ~= value or value < -127 or value > 127 then
+			return false, nil
+		end
+		return true, value >= 0 and math.floor(value) or math.ceil(value)
+	end,
+}
+
+local WRITE_PROP_DESC = {}
+for prop, info in LIMB_PROPS do
+	if info.writable then
+		WRITE_PROP_DESC[prop] = {
+			orig     = "Original" .. prop,
+			canon    = prop,
+			validate = PROP_VALIDATORS[info.valType],
+		}
 	end
-	return value
+end
+for alias, canon in PROP_ALIASES do
+	if WRITE_PROP_DESC[canon] then
+		WRITE_PROP_DESC[alias] = WRITE_PROP_DESC[canon]
+	end
 end
 
 local REMOTE_URLS = {
@@ -644,10 +677,10 @@ local function getRealPropSig(entry, limb, prop)
 	return sig
 end
 
-local function collectTempDisabled(realSignal, bucket, tempSet, emptyAt, now)
-	if not realSignal then return bucket end
+local function suppressSignalConnections(realSignal, disabledConns, disabledSet, emptyAt, now)
+	if not realSignal then return end
 	if emptyAt and emptyAt[realSignal] and (now - emptyAt[realSignal]) < CONN_RECHECK_INTERVAL then
-		return bucket
+		return
 	end
 	local conns = getconnections(realSignal)
 	local foundExternal = false
@@ -661,12 +694,9 @@ local function collectTempDisabled(realSignal, bucket, tempSet, emptyAt, now)
 					pcall(conn.Disable, conn)
 					if conn.Enabled then
 						pcall(conn.Disconnect, conn)
-					else
-						if not bucket then bucket = {} end
-						bucket[#bucket + 1] = conn
-						if tempSet then
-							tempSet[conn] = true
-						end
+					elseif disabledSet and not disabledSet[conn] then
+						disabledSet[conn] = true
+						disabledConns[#disabledConns + 1] = conn
 					end
 				end
 			end
@@ -675,15 +705,19 @@ local function collectTempDisabled(realSignal, bucket, tempSet, emptyAt, now)
 	if emptyAt then
 		emptyAt[realSignal] = foundExternal and nil or now
 	end
-	return bucket
 end
 
 local function beginSuppressedWrite(entry, limb, propName)
-	if not (hasGetconnections and entry and limb) then return nil, nil end
-	local tempSet = entry._tempDisabledSet
-	if not tempSet then
-		tempSet = setmetatable({}, { __mode = "k" })
-		entry._tempDisabledSet = tempSet
+	if not (hasGetconnections and entry and limb) then return end
+	local disabledConns = entry._disabledConns
+	if not disabledConns then
+		disabledConns = {}
+		entry._disabledConns = disabledConns
+	end
+	local disabledSet = entry._disabledConnSet
+	if not disabledSet then
+		disabledSet = setmetatable({}, { __mode = "k" })
+		entry._disabledConnSet = disabledSet
 	end
 	local emptyAt = entry._connEmptyAt
 	if not emptyAt then
@@ -692,31 +726,14 @@ local function beginSuppressedWrite(entry, limb, propName)
 	end
 	local now = os.clock()
 
-	local bucket = collectTempDisabled(entry._realChangedSig, nil, tempSet, emptyAt, now)
+	suppressSignalConnections(entry._realChangedSig, disabledConns, disabledSet, emptyAt, now)
 	if not propName then
 		for i = 1, #SWEPT_BLOCKED_PROPS do
-			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket, tempSet, emptyAt, now)
+			suppressSignalConnections(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), disabledConns, disabledSet, emptyAt, now)
 		end
 	elseif spoofWriteKeys[propName] then
 		local canon = PROP_ALIASES[propName] or propName
-		bucket = collectTempDisabled(getRealPropSig(entry, limb, canon), bucket, tempSet, emptyAt, now)
-	end
-	return bucket, tempSet
-end
-
-local function reenableBatch(list, tempSet)
-	for i = 1, #list do
-		local conn = list[i]
-		if tempSet then
-			tempSet[conn] = nil
-		end
-		pcall(conn.Enable, conn)
-	end
-end
-
-local function endSuppressedWrite(tempDisabled, tempSet)
-	if tempDisabled then
-		task.defer(reenableBatch, tempDisabled, tempSet)
+		suppressSignalConnections(getRealPropSig(entry, limb, canon), disabledConns, disabledSet, emptyAt, now)
 	end
 end
 
@@ -729,23 +746,52 @@ local function capturePhysicsSnapshot(entry, limb)
 	entry.OriginalCOMOffset            = limb.CFrame:PointToObjectSpace(origCOM)
 end
 
+local function rawWriteProp(limb, prop, value)
+	local origNew = limbData._origNewIndex
+	if origNew then
+		origNew(limb, prop, value)
+	else
+		limb[prop] = value
+	end
+end
+
 local function setLimbPropSuppressed(entry, limb, propName, value)
-	local temp, tempSet = beginSuppressedWrite(entry, limb, propName)
+	beginSuppressedWrite(entry, limb, propName)
 	entry._internalWrite = true
-	limb[propName] = value
+	rawWriteProp(limb, propName, value)
 	entry._internalWrite = false
-	endSuppressedWrite(temp, tempSet)
 end
 
 local function runSuppressedMultiWrite(entry, limb, fn)
-	local temp, tempSet = beginSuppressedWrite(entry, limb, nil)
+	beginSuppressedWrite(entry, limb, nil)
 	entry._internalWrite = true
 	fn(entry, limb)
 	entry._internalWrite = false
-	endSuppressedWrite(temp, tempSet)
 end
 
 local function rawRestoreBody(entry, limb)
+	local origNew = limbData._origNewIndex
+	if origNew then
+		if entry.OriginalSize ~= nil then
+			origNew(limb, "Size", entry.OriginalSize)
+		end
+		if entry.OriginalTransparency ~= nil then
+			origNew(limb, "Transparency", entry.OriginalTransparency)
+		end
+		if entry.OriginalCanTouch ~= nil then
+			origNew(limb, "CanTouch", entry.OriginalCanTouch)
+		end
+		if entry.OriginalCastShadow ~= nil then
+			origNew(limb, "CastShadow", entry.OriginalCastShadow)
+		end
+		if entry.TargetMassless ~= nil and entry.OriginalMassless ~= nil then
+			origNew(limb, "Massless", entry.OriginalMassless)
+		end
+		if entry.TargetRootPriority ~= nil and entry.OriginalRootPriority ~= nil then
+			origNew(limb, "RootPriority", entry.OriginalRootPriority)
+		end
+		return
+	end
 	if entry.OriginalSize ~= nil then
 		limb.Size = entry.OriginalSize
 	end
@@ -770,14 +816,34 @@ local function restoreEntryRawProps(entry, limb)
 	runSuppressedMultiWrite(entry, limb, rawRestoreBody)
 end
 
-local function cleanupEntrySignals(entry)
-	entry._realChangedSig  = nil
-	entry._realPropSigs    = nil
-	entry._tempDisabledSet = nil
-	entry._connEmptyAt     = nil
+local function reenableDisabledConns(disabledConns)
+	local prevId = beginElevated()
+	for i = 1, #disabledConns do
+		pcall(disabledConns[i].Enable, disabledConns[i])
+	end
+	endElevated(prevId)
 end
 
-limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
+local function cleanupEntrySignals(entry, limbAlive)
+	entry._realChangedSig  = nil
+	entry._realPropSigs    = nil
+	entry._connEmptyAt     = nil
+	entry._disabledConnSet = nil
+
+	local disabledConns = entry._disabledConns
+	entry._disabledConns = nil
+	if disabledConns and #disabledConns > 0 and limbAlive then
+		if task.delay then
+			task.delay(0.05, reenableDisabledConns, disabledConns)
+		else
+			task.defer(function()
+				task.defer(reenableDisabledConns, disabledConns)
+			end)
+		end
+	end
+end
+
+limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag, rawIdx)
 	if data._internalWrite then
 		return false, nil
 	end
@@ -786,7 +852,7 @@ limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
 		local mapped = spoofReadKeys[tag]
 		if type(mapped) == "string" then
 			return true, data[mapped]
-		elseif not mapped then
+		elseif mapped == nil then
 			local clean = normalizeSpoofKey(tag)
 			if clean ~= tag then
 				mapped = spoofReadKeys[clean]
@@ -800,12 +866,21 @@ limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
 	if tag == READ_SPECIAL_COM then
 		local limb   = data.Limb
 		local offset = data.OriginalCOMOffset
-		if limb and limb.Parent ~= nil and offset then
-			data._internalWrite = true
-			local cf = limb.CFrame
-			data._internalWrite = false
-			if cf then
-				return true, cf:PointToWorldSpace(offset)
+		if limb and offset then
+			if rawIdx then
+				if rawIdx(limb, "Parent") ~= nil then
+					local cf = rawIdx(limb, "CFrame")
+					if cf then
+						return true, cf:PointToWorldSpace(offset)
+					end
+				end
+			elseif limb.Parent ~= nil then
+				data._internalWrite = true
+				local cf = limb.CFrame
+				data._internalWrite = false
+				if cf then
+					return true, cf:PointToWorldSpace(offset)
+				end
 			end
 		end
 		return true, data.OriginalAssemblyCenterOfMass
@@ -839,28 +914,32 @@ end
 
 local applySpoofedWriteSignals = hideStackFn(function(limb, data, canon)
 	data._connEmptyAt = nil
-	local tempSet = data._tempDisabledSet
-	fireSignalConnections(getRealPropSig(data, limb, canon), tempSet)
-	fireSignalConnections(data._realChangedSig, tempSet, canon)
+	local disabledSet = data._disabledConnSet
+	fireSignalConnections(getRealPropSig(data, limb, canon), disabledSet)
+	fireSignalConnections(data._realChangedSig, disabledSet, canon)
 end)
 
 limbData._writeSpoof = hideStackFn(function(limb, data, clean, value, orig)
 	if data._internalWrite then
 		return false
 	end
-	if not orig then
+	local desc = WRITE_PROP_DESC[clean]
+	if not desc then
+		if orig then return false end
 		clean = normalizeSpoofKey(clean)
-		orig  = spoofWriteKeys[clean]
-		if not orig then
+		desc  = WRITE_PROP_DESC[clean]
+		if not desc then
 			return false
 		end
 	end
-	local canon = PROP_ALIASES[clean] or clean
-	if not isValidPropValue(canon, value) then
+	local valid, sanitized = desc.validate(value)
+	if not valid then
 		return false
 	end
-	value = sanitizePropValue(canon, value)
+	value = sanitized
 
+	local canon = desc.canon
+	orig        = orig or desc.orig
 	if (canon == "RootPriority" and data.TargetRootPriority == nil)
 		or (canon == "Massless" and data.TargetMassless == nil) then
 		data[orig] = value
@@ -890,29 +969,60 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	local activeLimbBlocked = limbBlocked
 	local activeSpoofRead   = spoofReadKeys
 	local activeSpoofWrite  = spoofWriteKeys
+	local _checkcaller      = checkcaller
+	local _type             = type
+	local _strByte          = string.byte
+	local _strFind          = string.find
+	local _strSub           = string.sub
+	local _firstByte        = spoofFirstByte
+	local MAX_NEG_CACHE     = 256
 
 	local function rawIndexHook(...)
-		local self, key = ...
-		if self ~= nil then
-			local data = activeLimbBlocked[self]
-			if data and not data._internalWrite and not checkcaller() then
-				local tag = activeSpoofRead[key]
-				if not tag then
-					local clean = normalizeSpoofKey(key)
-					if clean ~= key then
-						tag = activeSpoofRead[clean]
-					end
-				end
-				if tag then
-					if type(tag) == "string" then
+		local self = ...
+		local data = activeLimbBlocked[self]
+		if data then
+			local _, key = ...
+			local tag = activeSpoofRead[key]
+			if tag then
+				if not data._internalWrite and not _checkcaller() then
+					if tag ~= READ_SPECIAL_COM then
 						return data[tag]
 					end
 					local readSpoof = limbData._readSpoof
 					if readSpoof then
-						local hit, val = readSpoof(data, key, tag)
+						local hit, val = readSpoof(data, key, tag, originalIndex)
 						if hit then
 							return val
 						end
+					end
+				end
+			elseif tag == nil and _type(key) == "string" then
+				if not data._internalWrite and not _checkcaller() then
+					if _firstByte[_strByte(key, 1)] then
+						local nulPos = _strFind(key, "\0", 1, true)
+						if nulPos then
+							if nulPos > 1 then
+								local cleanTag = activeSpoofRead[_strSub(key, 1, nulPos - 1)]
+								if cleanTag then
+									if cleanTag ~= READ_SPECIAL_COM then
+										return data[cleanTag]
+									end
+									local readSpoof = limbData._readSpoof
+									if readSpoof then
+										local hit, val = readSpoof(data, key, cleanTag, originalIndex)
+										if hit then
+											return val
+										end
+									end
+								end
+							end
+						elseif limbData._readNegCount < MAX_NEG_CACHE then
+							activeSpoofRead[key] = false
+							limbData._readNegCount += 1
+						end
+					elseif limbData._readNegCount < MAX_NEG_CACHE then
+						activeSpoofRead[key] = false
+						limbData._readNegCount += 1
 					end
 				end
 			end
@@ -921,22 +1031,40 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	end
 
 	local function rawNewIndexHook(...)
-		local self, key, value = ...
-		if self ~= nil then
-			local data = activeLimbBlocked[self]
-			if data and not data._internalWrite and not checkcaller() then
-				local clean = key
-				local orig  = activeSpoofWrite[key]
-				if not orig then
-					clean = normalizeSpoofKey(key)
-					if clean ~= key then
-						orig = activeSpoofWrite[clean]
+		local self = ...
+		local data = activeLimbBlocked[self]
+		if data then
+			local _, key, value = ...
+			local orig = activeSpoofWrite[key]
+			if orig then
+				if not data._internalWrite and not _checkcaller() then
+					local writeSpoof = limbData._writeSpoof
+					if writeSpoof and writeSpoof(self, data, key, value, orig) then
+						return
 					end
 				end
-				if orig then
-					local writeSpoof = limbData._writeSpoof
-					if writeSpoof and writeSpoof(self, data, clean, value, orig) then
-						return
+			elseif orig == nil and _type(key) == "string" then
+				if not data._internalWrite and not _checkcaller() then
+					if _firstByte[_strByte(key, 1)] then
+						local nulPos = _strFind(key, "\0", 1, true)
+						if nulPos then
+							if nulPos > 1 then
+								local clean = _strSub(key, 1, nulPos - 1)
+								local cleanOrig = activeSpoofWrite[clean]
+								if cleanOrig then
+									local writeSpoof = limbData._writeSpoof
+									if writeSpoof and writeSpoof(self, data, clean, value, cleanOrig) then
+										return
+									end
+								end
+							end
+						elseif limbData._writeNegCount < MAX_NEG_CACHE then
+							activeSpoofWrite[key] = false
+							limbData._writeNegCount += 1
+						end
+					elseif limbData._writeNegCount < MAX_NEG_CACHE then
+						activeSpoofWrite[key] = false
+						limbData._writeNegCount += 1
 					end
 				end
 			end
@@ -1006,6 +1134,8 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	end
 
 	if indexHooked and newIndexHooked then
+		limbData._origIndex         = originalIndex
+		limbData._origNewIndex      = originalNewIndex
 		limbData._hooksV2Installed  = true
 		limbData._hooksV2DynamicCOM = true
 		spoofReadKeys.AssemblyCenterOfMass = READ_SPECIAL_COM
@@ -1141,7 +1271,7 @@ local function setupLimbWatchdog(entry, limb, settings)
 			lastWatchWrite[propName] = now
 			if prev and (now - prev) < 0.1 then
 				entry._internalWrite = true
-				limb[propName]       = target
+				rawWriteProp(limb, propName, target)
 				entry._internalWrite = false
 			else
 				local prevId = beginElevated()
@@ -1175,7 +1305,7 @@ function LimbExtender:_saveEntryData(char, limb)
 				restoreEntryRawProps(entry, prevLimb)
 			end
 			limbBlocked[prevLimb] = nil
-			cleanupEntrySignals(entry)
+			cleanupEntrySignals(entry, prevAlive)
 		end
 		entry._appliedSize = nil
 		entry._scaleBound  = nil
@@ -1214,7 +1344,8 @@ function LimbExtender:_saveEntryData(char, limb)
 			_watchConn                   = nil,
 			_realChangedSig              = false,
 			_realPropSigs                = nil,
-			_tempDisabledSet             = nil,
+			_disabledConns               = nil,
+			_disabledConnSet             = nil,
 			_connEmptyAt                 = nil,
 		}
 		cache[char] = entry
@@ -1310,6 +1441,28 @@ function LimbExtender:_getLocalPosition()
 end
 
 local function rawApplyTargetsBody(entry, limb)
+	local origNew = limbData._origNewIndex
+	if origNew then
+		if limb.Size ~= entry.TargetSize then
+			origNew(limb, "Size", entry.TargetSize)
+		end
+		if limb.Transparency ~= entry.TargetTransparency then
+			origNew(limb, "Transparency", entry.TargetTransparency)
+		end
+		if limb.CanTouch ~= entry.TargetCanTouch then
+			origNew(limb, "CanTouch", entry.TargetCanTouch)
+		end
+		if limb.CastShadow ~= entry.TargetCastShadow then
+			origNew(limb, "CastShadow", entry.TargetCastShadow)
+		end
+		if entry.TargetMassless ~= nil and limb.Massless ~= entry.TargetMassless then
+			origNew(limb, "Massless", entry.TargetMassless)
+		end
+		if entry.TargetRootPriority ~= nil and limb.RootPriority ~= entry.TargetRootPriority then
+			origNew(limb, "RootPriority", entry.TargetRootPriority)
+		end
+		return
+	end
 	if limb.Size ~= entry.TargetSize then
 		limb.Size = entry.TargetSize
 	end
@@ -1516,7 +1669,7 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 		limbBlocked[entry.Limb] = nil
 	end
 
-	cleanupEntrySignals(entry)
+	cleanupEntrySignals(entry, limbAlive)
 
 	cache[char] = nil
 	local idx   = self._cacheIndex[char]
