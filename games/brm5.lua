@@ -206,19 +206,30 @@ end
 local function registerActor(actor)
 	if type(actor) ~= "table" or extender._destroyed then return end
 	local model = actor.Character
-	if typeof(model) ~= "Instance" or model.Parent == nil then return end
+	if typeof(model) ~= "Instance" then return end
 
 	actorByModel[model] = actor
 	if isExtenderRunning() then
 		hookActorDied(actor)
 	end
+	if model.Parent == nil then return end
 
 	local owner         = actor.Owner
 	local isLocalPlayer = actor.IsLocalPlayer == true
 	if isLocalPlayer and not owner then
 		owner = localPlayer
 	end
-	if not isValidPlayer(owner) then return end
+	if not isValidPlayer(owner) then
+		if actor.Owner == nil and not actor.IsLocalPlayer and isExtenderRunning() then
+			if type(extender.ReevaluateNPC) == "function" then
+				extender:ReevaluateNPC(model)
+			end
+			if not isActorDead(actor) and type(extender.SetTargetDead) == "function" then
+				extender:SetTargetDead(model, false)
+			end
+		end
+		return
+	end
 
 	local prevOwner = registeredOwners[model]
 	if prevOwner and prevOwner ~= owner then
@@ -341,6 +352,21 @@ end
 local function isBRM5AICharacter(model)
 	if not model or model.Parent == nil or extender._destroyed then return false end
 	local actor = actorByModel[model]
+	if not actor then
+		local actors = replicatorService.Actors
+		if type(actors) == "table" then
+			for _, a in actors do
+				if type(a) == "table" and a.Character == model then
+					actor = a
+					actorByModel[model] = a
+					if isExtenderRunning() then
+						hookActorDied(a)
+					end
+					break
+				end
+			end
+		end
+	end
 	return actor ~= nil and actor.Owner == nil and not actor.IsLocalPlayer
 end
 
