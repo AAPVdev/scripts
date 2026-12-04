@@ -87,6 +87,54 @@ local function resolveCharacterRoot(model)
 	return model:FindFirstChildWhichIsA("BasePart", true)
 end
 
+local function normalizeNPCDetectionMode(mode)
+	if mode == "Smart" or mode == "All" then
+		return mode
+	end
+	return "Humanoid"
+end
+
+local function hasBasePartChild(model, name)
+	local c = model:FindFirstChild(name)
+	return c ~= nil and c:IsA("BasePart")
+end
+
+local function hasHealthMarker(model)
+	if type(model:GetAttribute("Health")) == "number"
+		or type(model:GetAttribute("HP")) == "number"
+		or type(model:GetAttribute("MaxHealth")) == "number" then
+		return true
+	end
+	local h = model:FindFirstChild("Health") or model:FindFirstChild("HP")
+	return h ~= nil and (h.ClassName == "NumberValue" or h.ClassName == "IntValue")
+end
+
+local function matchesHeuristicNPC(model, isWorkspaceFallback, targetLimbSeg)
+	-- Tier 1: Standard rig anatomy without Humanoid (direct-child C calls, 0 allocs)
+	local hasHead = hasBasePartChild(model, "Head")
+	local hasHRP  = hasBasePartChild(model, "HumanoidRootPart")
+	if hasHead and (hasHRP or hasBasePartChild(model, "UpperTorso") or hasBasePartChild(model, "Torso") or hasBasePartChild(model, "LowerTorso")) then
+		return true
+	end
+	if hasHRP and (hasBasePartChild(model, "UpperTorso") or hasBasePartChild(model, "Torso")) then
+		return true
+	end
+
+	-- Tier 2: AnimationController-driven custom rig (monsters, skinned meshes)
+	if model:FindFirstChildOfClass("AnimationController") ~= nil then
+		if not isWorkspaceFallback then
+			return true
+		end
+		if hasHead or hasHRP
+			or (targetLimbSeg and hasBasePartChild(model, targetLimbSeg))
+			or hasHealthMarker(model) then
+			return true
+		end
+	end
+
+	return false
+end
+
 local function disconnectConn(conn)
 	if conn and conn.Connected then
 		conn:Disconnect()
@@ -157,6 +205,7 @@ local DEFAULTS = {
 	STOP_TRACKING_ON_DEATH = true,
 	DEATH_DETECT_METHOD    = "Health",
 	NPC_REQUIRE_HUMANOID   = true,
+	NPC_DETECTION_MODE     = "Humanoid",
 	CUSTOM_HEALTH_CHECK    = nil,
 	CUSTOM_DEATH_EVENTS    = false,
 	ON_LIMB_READY          = nil,
@@ -268,6 +317,13 @@ local function mergeSettings(user)
 		s.NPC_DIRECTORIES = {}
 	elseif not (type(user) == "table" and type(user.NPC_DIRECTORIES) == "table") then
 		s.NPC_DIRECTORIES = table.clone(s.NPC_DIRECTORIES)
+	end
+
+	s.NPC_DETECTION_MODE = normalizeNPCDetectionMode(s.NPC_DETECTION_MODE)
+	if type(user) == "table" and user.NPC_REQUIRE_HUMANOID == false and user.NPC_DETECTION_MODE == nil then
+		s.NPC_DETECTION_MODE = "Smart"
+	elseif s.NPC_DETECTION_MODE ~= "Humanoid" then
+		s.NPC_REQUIRE_HUMANOID = false
 	end
 
 	return s
@@ -708,7 +764,7 @@ function TargetEntry:RefreshGuard(notifyOnDiff)
 
 			if humanoid then
 				self:_connectDeathSignal(humanoid)
-			elseif settings.NPC_REQUIRE_HUMANOID ~= false or self.player ~= nil then
+			elseif self._manager:_isHumanoidRequired() or self.player ~= nil then
 				self._humWaitConn = model.ChildAdded:Connect(function(child)
 					if not self._destroyed and child.ClassName == "Humanoid" then
 						self._humWaitConn = disconnectConn(self._humWaitConn)
@@ -982,7 +1038,7 @@ function TargetEntry:_bindFilterWatch()
 	local model = self.model
 	if not isLiveInstance(model) then return end
 	local mgr = self._manager
-	if mgr._settings.NPC_REQUIRE_HUMANOID == false or type(mgr._settings.NPC_FILTER) ~= "function" then
+	if not mgr:_isHumanoidRequired() or type(mgr._settings.NPC_FILTER) ~= "function" then
 		return
 	end
 
@@ -1039,7 +1095,7 @@ function TargetEntry:EvaluateFilter(preFiltered)
 	self:_updateTrackedState(false, false)
 
 	if not eligible and not self._destroyed
-		and self._manager._settings.NPC_REQUIRE_HUMANOID ~= false
+		and self._manager:_isHumanoidRequired()
 		and type(self._manager._settings.NPC_FILTER) == "function" then
 		self:_bindFilterWatch()
 	else
@@ -1052,8 +1108,20 @@ function TargetEntry:IsStructurallyValid()
 	local model   = self.model
 	if not isParented(model) or not model:IsA("Model") then return false end
 	if model == manager:GetLocalCharacter() then return false end
-	if manager._settings.NPC_REQUIRE_HUMANOID ~= false and not model:FindFirstChildOfClass("Humanoid") then
-		return false
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		if manager:_isHumanoidRequired() then
+			return false
+		end
+		if type(manager._settings.NPC_FILTER) ~= "function" then
+			local isWsFallback = (self._dir == Workspace) and manager._usingFallbackWorkspace
+			local mode = manager._settings.NPC_DETECTION_MODE
+			if mode == "Smart" and not matchesHeuristicNPC(model, isWsFallback, manager:_getTargetLimbFirstSeg()) then
+				return false
+			elseif mode == "All" and (isWsFallback or model:FindFirstChildWhichIsA("BasePart") == nil) then
+				return false
+			end
+		end
 	end
 	if manager:GetPlayerFromCharacter(model) then return false end
 	return true
@@ -1188,6 +1256,7 @@ function PlayerSlot:_onCharacterAdded(char)
 	end
 
 	self._character = char
+	self._parent._playerCharSet[char] = true
 	if self._eligible then
 		local entry = TargetEntry.new(self._parent, char, self.player)
 		if self._destroyed or self._character ~= char or not self._eligible then
@@ -1212,6 +1281,7 @@ function PlayerSlot:_onCharacterRemoving(char)
 	if self._character == oldChar then
 		self._character = nil
 	end
+	self._parent._playerCharSet[oldChar] = nil
 end
 
 function PlayerSlot:Destroy()
@@ -1224,6 +1294,10 @@ function PlayerSlot:Destroy()
 		local entry = self._entry
 		self._entry = nil
 		entry:Destroy()
+	end
+	local oldChar = self._character
+	if oldChar then
+		self._parent._playerCharSet[oldChar] = nil
 	end
 	self._character = nil
 end
@@ -1335,6 +1409,7 @@ function Manager.new(userSettings)
 		_compiledTeamBlacklist   = nil,
 
 		_playerTable        = {},
+		_playerCharSet      = {},
 		_playerRescanTimer  = nil,
 		_customPlayerChars  = {},
 		_customCharToPlayer = {},
@@ -1384,6 +1459,14 @@ function Manager.new(userSettings)
 	self:_bindLocalPlayerSignals()
 
 	return self
+end
+
+function Manager:_isHumanoidRequired()
+	return self._settings.NPC_REQUIRE_HUMANOID ~= false and self._settings.NPC_DETECTION_MODE == "Humanoid"
+end
+
+function Manager:_getTargetLimbFirstSeg()
+	return self._limbPath and self._limbPath.segs[1] or nil
 end
 
 function Manager:IsRunning()
@@ -1679,7 +1762,7 @@ function Manager:_isIgnoredNPCAncestry(model, rootDir)
 		if parent == cam or parent == Terrain or parent == localChar then
 			return true
 		end
-		if self._npcSet[parent] or self._customCharToPlayer[parent] then
+		if self._npcSet[parent] or self._customCharToPlayer[parent] or self._playerCharSet[parent] then
 			return true
 		end
 		local cn = parent.ClassName
@@ -1694,27 +1777,44 @@ function Manager:_isIgnoredNPCAncestry(model, rootDir)
 	return false
 end
 
-function Manager:_checkNPCStructural(model, allowMissingWatch)
+function Manager:_checkNPCStructural(model, allowMissingWatch, isWorkspaceFallback)
 	if not model or not model:IsA("Model") then return false, false, nil end
 	if model == self:GetLocalCharacter() then return false, false, nil end
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if not hum and self._settings.NPC_REQUIRE_HUMANOID ~= false then
+	if hum then
+		if self:GetPlayerFromCharacter(model) then return false, false, nil end
+		return true, false, hum
+	end
+	if self:_isHumanoidRequired() then
 		if not allowMissingWatch then return false, false, nil end
 		if self:GetPlayerFromCharacter(model) then return false, false, nil end
 		return false, true, nil
 	end
 	if self:GetPlayerFromCharacter(model) then return false, false, nil end
-	return true, false, hum
+	if type(self._settings.NPC_FILTER) == "function" then
+		return true, false, nil
+	end
+	local mode = self._settings.NPC_DETECTION_MODE
+	if mode == "Smart" then
+		return matchesHeuristicNPC(model, isWorkspaceFallback == true, self:_getTargetLimbFirstSeg()), false, nil
+	elseif mode == "All" then
+		return (not isWorkspaceFallback) and (model:FindFirstChildWhichIsA("BasePart") ~= nil), false, nil
+	end
+	return false, false, nil
 end
 
-function Manager:_registerNPC(model, dir, isInitialScan, skipHumanoidWatch)
+function Manager:_registerNPC(model, dir, isInitialScan, skipHumanoidWatch, isWorkspaceFallback)
 	if self._destroyed or not model then return false end
 	if not isParented(model) then return false end
 	if self._npcSet[model] or self._pendingWatchConns[model] then return false end
 	if not isInitialScan and not isLiveInstance(model) then return false end
 
+	if isWorkspaceFallback == nil then
+		isWorkspaceFallback = (dir == Workspace and self._usingFallbackWorkspace)
+	end
+
 	local allowWatch = (not isInitialScan) and (not skipHumanoidWatch)
-	local valid, missingHumanoid, hum = self:_checkNPCStructural(model, allowWatch)
+	local valid, missingHumanoid, hum = self:_checkNPCStructural(model, allowWatch, isWorkspaceFallback)
 	if not valid then
 		if allowWatch and missingHumanoid then
 			self:_watchForHumanoid(model, dir)
@@ -1723,7 +1823,7 @@ function Manager:_registerNPC(model, dir, isInitialScan, skipHumanoidWatch)
 	end
 
 	local preFiltered = false
-	if self._settings.NPC_REQUIRE_HUMANOID == false then
+	if not self:_isHumanoidRequired() then
 		local filter = self._settings.NPC_FILTER
 		if type(filter) == "function" then
 			local okF, resF = pcall(filter, model)
@@ -2031,7 +2131,7 @@ function Manager:_scanDirectoryTree(dir, uid, gen, isWorkspaceFallback)
 										self:_finishRegisterNPC(child, dir, hum)
 									end
 									budget = budget + 8
-								elseif self._settings.NPC_REQUIRE_HUMANOID == false then
+								elseif not self:_isHumanoidRequired() then
 									local filter = self._settings.NPC_FILTER
 									local hasFilter = type(filter) == "function"
 									local accepted = false
@@ -2039,7 +2139,12 @@ function Manager:_scanDirectoryTree(dir, uid, gen, isWorkspaceFallback)
 										local okF, resF = pcall(filter, child)
 										accepted = okF and resF == true
 									else
-										accepted = not isWorkspaceFallback
+										local mode = self._settings.NPC_DETECTION_MODE
+										if mode == "Smart" then
+											accepted = matchesHeuristicNPC(child, isWorkspaceFallback, self:_getTargetLimbFirstSeg())
+										elseif mode == "All" then
+											accepted = (not isWorkspaceFallback) and (child:FindFirstChildWhichIsA("BasePart") ~= nil)
+										end
 									end
 									if accepted and not self:GetPlayerFromCharacter(child) then
 										self:_finishRegisterNPC(child, dir, nil, hasFilter)
@@ -2108,6 +2213,15 @@ function Manager:_activateDirectory(dir, useDescendants)
 		elseif desc:IsA("Model") then
 			if self._npcSet[desc] then return end
 			model = desc
+		elseif not self:_isHumanoidRequired() then
+			if desc.ClassName == "AnimationController"
+				or ((desc.Name == "Head" or desc.Name == "HumanoidRootPart") and desc:IsA("BasePart")) then
+				local parent = desc.Parent
+				if not parent or not parent:IsA("Model") or self._npcSet[parent] then return end
+				model = parent
+			else
+				return
+			end
 		else
 			return
 		end
@@ -2122,7 +2236,7 @@ function Manager:_activateDirectory(dir, useDescendants)
 				and isParented(model)
 				and not self._npcSet[model]
 				and not self:_isIgnoredNPCAncestry(model, dir) then
-				self:_registerNPC(model, dir, false, true)
+				self:_registerNPC(model, dir, false, true, isWorkspaceFallback)
 			end
 		end)
 	end, uid .. "_DescendantAdded")
@@ -2523,6 +2637,7 @@ function Manager:_stopPlayerTracking()
 		toDestroy[#toDestroy + 1] = pd
 	end
 	table.clear(self._playerTable)
+	table.clear(self._playerCharSet)
 
 	for i = 1, #toDestroy do
 		toDestroy[i]:Destroy()
@@ -2679,6 +2794,24 @@ function Manager:Set(key, value)
 		local cleanDirs = sanitizeDirectoryList(value)
 		if areListsEqual(self._settings[key], cleanDirs) then return end
 		self._settings[key] = cleanDirs
+	elseif key == "NPC_DETECTION_MODE" then
+		local norm = normalizeNPCDetectionMode(value)
+		local reqHum = (norm == "Humanoid")
+		if self._settings[key] == norm and self._settings.NPC_REQUIRE_HUMANOID == reqHum then return end
+		self._settings[key] = norm
+		self._settings.NPC_REQUIRE_HUMANOID = reqHum
+		if self._running and self._npcConnsStarted then
+			self:_rescanNPCFilter()
+			if norm ~= "Humanoid" then
+				local gen = self._generation
+				for dir, uid in self._dirUidMap do
+					if isLiveInstance(dir) and (dir ~= Workspace or norm == "Smart" or type(self._settings.NPC_FILTER) == "function") then
+						self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
+					end
+				end
+			end
+		end
+		return
 	elseif FILTER_TABLE_KEYS[key] then
 		local nextList = type(value) == "table" and table.clone(value) or nil
 		if areListsEqual(self._settings[key], nextList) then return end
@@ -2706,11 +2839,17 @@ function Manager:Set(key, value)
 	end
 
 	if key == "NPC_REQUIRE_HUMANOID" then
+		if value == false and self._settings.NPC_DETECTION_MODE == "Humanoid" then
+			self._settings.NPC_DETECTION_MODE = "Smart"
+		elseif value ~= false then
+			self._settings.NPC_DETECTION_MODE = "Humanoid"
+		end
 		if self._running and self._npcConnsStarted then
 			if value == false then
-				local gen = self._generation
+				local mode = self._settings.NPC_DETECTION_MODE
+				local gen  = self._generation
 				for dir, uid in self._dirUidMap do
-					if isLiveInstance(dir) and (dir ~= Workspace or type(self._settings.NPC_FILTER) == "function") then
+					if isLiveInstance(dir) and (dir ~= Workspace or mode == "Smart" or type(self._settings.NPC_FILTER) == "function") then
 						self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
 					end
 				end
@@ -2792,10 +2931,11 @@ function Manager:Set(key, value)
 
 	if key == "NPC_FILTER" then
 		self:_rescanNPCFilter()
-		if self._running and self._npcConnsStarted and self._settings.NPC_REQUIRE_HUMANOID == false then
-			local gen = self._generation
+		if self._running and self._npcConnsStarted and not self:_isHumanoidRequired() then
+			local mode = self._settings.NPC_DETECTION_MODE
+			local gen  = self._generation
 			for dir, uid in self._dirUidMap do
-				if isLiveInstance(dir) and (dir ~= Workspace or type(value) == "function") then
+				if isLiveInstance(dir) and (dir ~= Workspace or mode == "Smart" or type(value) == "function") then
 					self:_scanDirectoryTree(dir, uid, gen, dir == Workspace)
 				end
 			end
@@ -2928,6 +3068,7 @@ function Manager:Destroy()
 	self._localConns:Destroy()
 	table.clear(self._customPlayerChars)
 	table.clear(self._customCharToPlayer)
+	table.clear(self._playerCharSet)
 	table.clear(self._customHealthGuards)
 	self._customLocalChar    = nil
 	self._localAnchor        = nil
