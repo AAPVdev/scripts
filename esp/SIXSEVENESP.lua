@@ -8,8 +8,7 @@ local UserInputService = cloneref(game:GetService("UserInputService"))
 local Workspace        = cloneref(game:GetService("Workspace"))
 
 -- Constants / Config
-local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
-local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
+local util = globalEnv.limbExtenderData.util
 
 local OBB_CORNER_SIGNS = {
 	{ -1, -1, -1 },
@@ -63,14 +62,6 @@ local HIGH_FPS_THRESHOLD_DT  = 0.0110
 local ULTRA_FPS_THRESHOLD_DT = 0.0055
 local FAST_FPS_THRESHOLD_DT  = 0.0095
 local PRESSURE_THRESHOLD_DT  = 0.0190
-
-local ROOT_PART_NAMES = {
-	"HumanoidRootPart",
-	"Root",
-	"UpperTorso",
-	"Torso",
-	"Head",
-}
 
 local STANDARD_RIG_PART_LIST = {
 	"Head",
@@ -148,19 +139,8 @@ local DEFAULT_OPTIONS = {
 	end,
 }
 
-local function cloneDeep(src, seen)
-	if type(src) ~= "table" then return src end
-	if seen and seen[src] then return seen[src] end
-	seen = seen or {}
-	local copy = table.clone(src)
-	seen[src] = copy
-	for k, v in copy do
-		if type(v) == "table" then
-			copy[k] = cloneDeep(v, seen)
-		end
-	end
-	return copy
-end
+local cloneDeep            = util.CloneDeep
+local resolveCharacterRoot = util.ResolveCharacterRoot
 
 local function mergeDeep(dst, src)
 	for k, v in src do
@@ -171,24 +151,6 @@ local function mergeDeep(dst, src)
 		end
 	end
 	return dst
-end
-
-local function resolveCharacterRoot(model, allowFallbackSearch)
-	if not model or not model.Parent then return nil end
-	local primary = model.PrimaryPart
-	if primary and primary.Parent ~= nil and primary:IsA("BasePart") then
-		return primary
-	end
-	for i = 1, #ROOT_PART_NAMES do
-		local part = model:FindFirstChild(ROOT_PART_NAMES[i])
-		if part and part:IsA("BasePart") then
-			return part
-		end
-	end
-	if allowFallbackSearch ~= false then
-		return model:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
 end
 
 local function computeUnextendedBBoxSize(model, root)
@@ -264,9 +226,6 @@ local function computeUnextendedBBoxSize(model, root)
 	return DEFAULT_RIG_BBOX_SIZE
 end
 
-local supportsTriangle = true
-local supportsSquare   = true
-
 local BUCKET_BASE_TYPE = {
 	Line         = "Line",
 	HealthBg     = "Line",
@@ -300,20 +259,8 @@ end
 
 local function createDrawingSlot(bucketKind)
 	local rawType = BUCKET_BASE_TYPE[bucketKind] or bucketKind
-	if rawType == "Triangle" and not supportsTriangle then
-		return nil
-	end
-	if rawType == "Square" and not supportsSquare then
-		return nil
-	end
-
 	local ok, obj = pcall(Drawing.new, rawType)
 	if not ok or not obj then
-		if rawType == "Triangle" then
-			supportsTriangle = false
-		elseif rawType == "Square" then
-			supportsSquare = false
-		end
 		return nil
 	end
 
@@ -574,7 +521,6 @@ local function newTargetDraw()
 		visible      = false,
 		boxOutline   = nil,
 		boxInline    = nil,
-		boxLines     = nil,
 		box3DLines   = nil,
 		box3DUsed    = 0,
 		tracer       = nil,
@@ -584,7 +530,6 @@ local function newTargetDraw()
 		distLabel    = nil,
 		arrowOutline = nil,
 		arrowFill    = nil,
-		arrowLines   = nil,
 		skelLines    = nil,
 		skelUsed     = 0,
 	}
@@ -600,12 +545,6 @@ end
 local function hide2DBox(draw)
 	hideSlot(draw.boxOutline)
 	hideSlot(draw.boxInline)
-	local boxLines = draw.boxLines
-	if boxLines then
-		for i = 1, 4 do
-			hideSlot(boxLines[i])
-		end
-	end
 end
 
 local function hide3DBox(draw)
@@ -622,11 +561,6 @@ end
 local function hideArrow(draw)
 	hideSlot(draw.arrowOutline)
 	hideSlot(draw.arrowFill)
-	local arrowLines = draw.arrowLines
-	if arrowLines then
-		hideSlot(arrowLines[1])
-		hideSlot(arrowLines[2])
-	end
 end
 
 local function hideSkeleton(draw)
@@ -659,12 +593,6 @@ local function releaseTargetDraw(pool, draw)
 	draw.visible = false
 	if draw.boxOutline then pool:Release("BoxOutline", draw.boxOutline); draw.boxOutline = nil end
 	if draw.boxInline then pool:Release("BoxInline", draw.boxInline); draw.boxInline = nil end
-	if draw.boxLines then
-		for i = 1, 4 do
-			if draw.boxLines[i] then pool:Release("Line", draw.boxLines[i]) end
-		end
-		draw.boxLines = nil
-	end
 	if draw.box3DLines then
 		local lines = draw.box3DLines
 		for i = 1, #lines do
@@ -680,11 +608,6 @@ local function releaseTargetDraw(pool, draw)
 	if draw.distLabel then pool:Release("Text", draw.distLabel); draw.distLabel = nil end
 	if draw.arrowOutline then pool:Release("ArrowOutline", draw.arrowOutline); draw.arrowOutline = nil end
 	if draw.arrowFill then pool:Release("Triangle", draw.arrowFill); draw.arrowFill = nil end
-	if draw.arrowLines then
-		if draw.arrowLines[1] then pool:Release("Line", draw.arrowLines[1]) end
-		if draw.arrowLines[2] then pool:Release("Line", draw.arrowLines[2]) end
-		draw.arrowLines = nil
-	end
 	if draw.skelLines then
 		local lines = draw.skelLines
 		for i = 1, #lines do
@@ -1409,102 +1332,58 @@ function SIXSEVENESP:_drawOffscreenArrowFast(draw, rootPos, color)
 
 	local pool = self._pool
 	local tri  = draw.arrowFill
-	if not tri and supportsTriangle then
+	if not tri then
 		tri = pool:Acquire("Triangle")
+		if not tri then return end
 		draw.arrowFill = tri
 	end
-	if tri then
-		local outline = draw.arrowOutline
-		if not outline then
-			outline = pool:Acquire("ArrowOutline")
-			draw.arrowOutline = outline
-		end
-		local pA, pB, pC
-		if (outline and (outline.x1 ~= tipX or outline.y1 ~= tipY)) or (tri.x1 ~= tipX or tri.y1 ~= tipY) then
-			pA = Vector2.new(tipX, tipY)
-		end
-		if (outline and (outline.x2 ~= bx or outline.y2 ~= by)) or (tri.x2 ~= bx or tri.y2 ~= by) then
-			pB = Vector2.new(bx, by)
-		end
-		if (outline and (outline.x3 ~= cx2 or outline.y3 ~= cy2)) or (tri.x3 ~= cx2 or tri.y3 ~= cy2) then
-			pC = Vector2.new(cx2, cy2)
-		end
-		if outline then
-			setSlotTriangle(outline, tipX, tipY, pA, bx, by, pB, cx2, cy2, pC, nil)
-		end
-		setSlotTriangle(tri, tipX, tipY, pA, bx, by, pB, cx2, cy2, pC, color)
-	else
-		local lines = draw.arrowLines
-		if not lines then
-			local l1 = pool:Acquire("Line")
-			local l2 = pool:Acquire("Line")
-			if l1 and l2 then
-				lines = { l1, l2 }
-				draw.arrowLines = lines
-			end
-		end
-		if lines then
-			local l1, l2 = lines[1], lines[2]
-			local pTip
-			if l1.x1 ~= tipX or l1.y1 ~= tipY or l2.x1 ~= tipX or l2.y1 ~= tipY then
-				pTip = Vector2.new(tipX, tipY)
-			end
-			setSlotLine(l1, tipX, tipY, pTip, bx, by, nil, color)
-			setSlotLine(l2, tipX, tipY, pTip, cx2, cy2, nil, color)
-		end
+	local outline = draw.arrowOutline
+	if not outline then
+		outline = pool:Acquire("ArrowOutline")
+		draw.arrowOutline = outline
 	end
+	local pA, pB, pC
+	if (outline and (outline.x1 ~= tipX or outline.y1 ~= tipY)) or (tri.x1 ~= tipX or tri.y1 ~= tipY) then
+		pA = Vector2.new(tipX, tipY)
+	end
+	if (outline and (outline.x2 ~= bx or outline.y2 ~= by)) or (tri.x2 ~= bx or tri.y2 ~= by) then
+		pB = Vector2.new(bx, by)
+	end
+	if (outline and (outline.x3 ~= cx2 or outline.y3 ~= cy2)) or (tri.x3 ~= cx2 or tri.y3 ~= cy2) then
+		pC = Vector2.new(cx2, cy2)
+	end
+	if outline then
+		setSlotTriangle(outline, tipX, tipY, pA, bx, by, pB, cx2, cy2, pC, nil)
+	end
+	setSlotTriangle(tri, tipX, tipY, pA, bx, by, pB, cx2, cy2, pC, color)
 end
 
 function SIXSEVENESP:_draw2DBoxFast(draw, x1, y1, x2, y2, color)
 	local pool      = self._pool
 	local boxInline = draw.boxInline
-	if not boxInline and supportsSquare then
+	if not boxInline then
 		boxInline = pool:Acquire("BoxInline")
+		if not boxInline then return end
 		draw.boxInline = boxInline
 	end
-	if boxInline then
-		local boxOutline = draw.boxOutline
-		if not boxOutline then
-			boxOutline = pool:Acquire("BoxOutline")
-			draw.boxOutline = boxOutline
-		end
-		local w = x2 - x1
-		local h = y2 - y1
-		local posVec, sizeVec
-		if (boxOutline and (boxOutline.x1 ~= x1 or boxOutline.y1 ~= y1)) or (boxInline.x1 ~= x1 or boxInline.y1 ~= y1) then
-			posVec = Vector2.new(x1, y1)
-		end
-		if (boxOutline and (boxOutline.x2 ~= w or boxOutline.y2 ~= h)) or (boxInline.x2 ~= w or boxInline.y2 ~= h) then
-			sizeVec = Vector2.new(w, h)
-		end
-		if boxOutline then
-			setSlotSquare(boxOutline, x1, y1, posVec, w, h, sizeVec, nil)
-		end
-		setSlotSquare(boxInline, x1, y1, posVec, w, h, sizeVec, color)
-		return
+	local boxOutline = draw.boxOutline
+	if not boxOutline then
+		boxOutline = pool:Acquire("BoxOutline")
+		draw.boxOutline = boxOutline
 	end
-
-	local lines = draw.boxLines
-	if not lines then
-		local top = pool:Acquire("Line")
-		if not top then return end
-		lines = {
-			top,
-			pool:Acquire("Line"),
-			pool:Acquire("Line"),
-			pool:Acquire("Line"),
-		}
-		draw.boxLines = lines
+	local w = x2 - x1
+	local h = y2 - y1
+	local posVec, sizeVec
+	if (boxOutline and (boxOutline.x1 ~= x1 or boxOutline.y1 ~= y1)) or (boxInline.x1 ~= x1 or boxInline.y1 ~= y1) then
+		posVec = Vector2.new(x1, y1)
 	end
-	local top, bot, lft, rgt = lines[1], lines[2], lines[3], lines[4]
-	local tl = Vector2.new(x1, y1)
-	local tr = Vector2.new(x2, y1)
-	local bl = Vector2.new(x1, y2)
-	local br = Vector2.new(x2, y2)
-	if top then setSlotLine(top, x1, y1, tl, x2, y1, tr, color) end
-	if bot then setSlotLine(bot, x1, y2, bl, x2, y2, br, color) end
-	if lft then setSlotLine(lft, x1, y1, tl, x1, y2, bl, color) end
-	if rgt then setSlotLine(rgt, x2, y1, tr, x2, y2, br, color) end
+	if (boxOutline and (boxOutline.x2 ~= w or boxOutline.y2 ~= h)) or (boxInline.x2 ~= w or boxInline.y2 ~= h) then
+		sizeVec = Vector2.new(w, h)
+	end
+	if boxOutline then
+		setSlotSquare(boxOutline, x1, y1, posVec, w, h, sizeVec, nil)
+	end
+	setSlotSquare(boxInline, x1, y1, posVec, w, h, sizeVec, color)
 end
 
 function SIXSEVENESP:_draw3DBoxFast(draw, cxArr, cyArr, valid, color)
@@ -1925,15 +1804,7 @@ function SIXSEVENESP:RenderStep(dt)
 		self._cachedFOV     = fov
 		self._cachedFOVMode = fovMode
 
-		local halfTan = math.tan(math.rad(math.clamp(fov, 1, 179) * 0.5))
-		local refAxis = newVpY
-		if fovMode == FOV_DIAGONAL then
-			refAxis = math.sqrt(newVpX * newVpX + newVpY * newVpY)
-		elseif fovMode == FOV_MAX_AXIS then
-			refAxis = math.max(newVpX, newVpY)
-		end
-
-		self._cachedFocalLen     = halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
+		self._cachedFocalLen     = util.ComputeFocalLength(newVpX, newVpY, fov, fovMode)
 		self._cachedTracerTopX   = (newVpX * 0.5) // 1
 		self._cachedTracerBottom = Vector2.new(self._cachedTracerTopX, (newVpY - 10) // 1)
 		self._cachedTracerCenter = Vector2.new(self._cachedTracerTopX, (newVpY * 0.5) // 1)
