@@ -20,7 +20,7 @@ limbData._spoofFirstByte       = limbData._spoofFirstByte       or {}
 limbData._gameScriptFns        = limbData._gameScriptFns        or {}
 limbData.chamsIdCounter        = limbData.chamsIdCounter        or 0
 limbData._hooksV2Installed     = limbData._hooksV2Installed     or false
-limbData._propSigHookInstalled = limbData._propSigHookInstalled or false
+limbData._getPropSigHandler    = nil
 limbData._active               = limbData._active               or false
 
 local function terminateExisting()
@@ -38,9 +38,7 @@ local okSig, rawGetPropChangedSig = pcall(function() return game.GetPropertyChan
 local hasGetPropSig               = okSig and type(rawGetPropChangedSig) == "function"
 local hasCheckcaller              = type(checkcaller) == "function"
 local hasGetconnections           = type(getconnections) == "function"
-local hasNewcclosure              = type(newcclosure) == "function"
 local hasHookmetamethod           = type(hookmetamethod) == "function"
-local hasHookfunction             = type(hookfunction) == "function"
 local hasGetrawmetatable          = type(getrawmetatable) == "function"
 local hasSetreadonly              = type(setreadonly) == "function"
 local hasSetStackHidden           = type(setstackhidden) == "function"
@@ -70,7 +68,6 @@ if type(oth) == "table" then
 end
 
 local executorName = string.lower(type(identifyexecutor) == "function" and identifyexecutor() or "")
-local wrapC        = hasNewcclosure and newcclosure or function(f) return f end
 
 local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
 	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
@@ -135,8 +132,6 @@ local DIST_MAX_PAD             = 5
 local DIST_MIN_FACTOR          = 0.1
 local MIN_LIMB_AXIS            = 0.05
 
-local READ_SPECIAL_CHANGED  = 1
-local READ_SPECIAL_PROP_SIG = 2
 local READ_SPECIAL_COM      = 3
 
 local ROOT_PART_NAMES = {
@@ -227,11 +222,6 @@ for alias, canon in PROP_ALIASES do
 	end
 end
 
-spoofReadKeys.Changed                  = READ_SPECIAL_CHANGED
-spoofReadKeys.changed                  = READ_SPECIAL_CHANGED
-spoofReadKeys.GetPropertyChangedSignal = READ_SPECIAL_PROP_SIG
-spoofReadKeys.getPropertyChangedSignal = READ_SPECIAL_PROP_SIG
-
 if limbData._hooksV2DynamicCOM then
 	spoofReadKeys.AssemblyCenterOfMass = READ_SPECIAL_COM
 	spoofReadKeys.assemblyCenterOfMass = READ_SPECIAL_COM
@@ -314,6 +304,7 @@ local SCHEMA = {
 	DEATH_DETECT_METHOD        = { default = "Health", kind = "manager", manager = "DEATH_DETECT_METHOD" },
 	REQUIRE_ANCHOR             = { default = true,    kind = "manager",  manager = "REQUIRE_ANCHOR" },
 	NPC_REQUIRE_HUMANOID       = { default = true,    kind = "manager",  manager = "NPC_REQUIRE_HUMANOID" },
+	NPC_DETECTION_MODE         = { default = "Humanoid", kind = "manager", manager = "NPC_DETECTION_MODE" },
 	CUSTOM_HEALTH_CHECK        = { default = nil,     kind = "manager",  manager = "CUSTOM_HEALTH_CHECK" },
 	CUSTOM_DEATH_EVENTS        = { default = false,   kind = "manager",  manager = "CUSTOM_DEATH_EVENTS" },
 	NPC_SPAWN_WAIT_TIMEOUT     = { default = 5,       kind = "manager",  manager = "NPC_SPAWN_WAIT_TIMEOUT" },
@@ -637,25 +628,6 @@ end
 local limbBlocked       = limbData.limbBlocked
 local ownWatchCallbacks = limbData.ownWatchCallbacks
 
-local function getOrCreateSignalPair(data, key)
-	local custom = data._customSignals
-	local real   = data._realSignals
-	if not custom then
-		custom = {}
-		real   = {}
-		data._customSignals = custom
-		data._realSignals   = real
-	end
-	local ev = custom[key]
-	if not ev then
-		local be    = Instance.new("BindableEvent")
-		real[key]   = be
-		ev          = be.Event
-		custom[key] = ev
-	end
-	return ev, real[key]
-end
-
 local function getRealPropSig(entry, limb, prop)
 	local propSigs = entry._realPropSigs
 	if not propSigs then
@@ -673,85 +645,7 @@ local function getRealPropSig(entry, limb, prop)
 	return sig
 end
 
-local function migrateSignalConnections(realSignal, signalKey, data)
-	if not realSignal then return end
-	local conns = getconnections(realSignal)
-	if #conns == 0 then return end
-
-	local migratedFns     = data._migratedFns
-	local disabledConns   = data._disabledConns
-	local disabledConnSet = data._disabledConnSet
-
-	for i = 1, #conns do
-		local conn = conns[i]
-		if conn.Enabled and conn.ForeignState ~= true and conn.LuaConnection ~= false then
-			local fn = conn.Function
-			if not (fn and ownWatchCallbacks[fn]) then
-				if type(fn) == "function" then
-					if not migratedFns then
-						migratedFns = setmetatable({}, { __mode = "ks" })
-						data._migratedFns = migratedFns
-					end
-					if not migratedFns[fn] then
-						migratedFns[fn] = true
-						local customEvent = getOrCreateSignalPair(data, signalKey)
-						customEvent:Connect(fn)
-					end
-				end
-				pcall(conn.Disable, conn)
-				if conn.Enabled then
-					pcall(conn.Disconnect, conn)
-				else
-					if not disabledConnSet then
-						disabledConnSet = setmetatable({}, { __mode = "ks" })
-						data._disabledConnSet = disabledConnSet
-					end
-					if not disabledConnSet[conn] then
-						disabledConnSet[conn] = true
-						if not disabledConns then
-							disabledConns = {}
-							data._disabledConns = disabledConns
-						end
-						disabledConns[#disabledConns + 1] = conn
-					end
-				end
-			end
-		end
-	end
-end
-
-local function sweepEntrySignals(entry, limb, propName, forceResweep)
-	if not (hasGetconnections and limbData._hooksV2Installed and entry and limb) then return end
-
-	if forceResweep or not entry._changedSwept then
-		entry._changedSwept = true
-		migrateSignalConnections(entry._realChangedSig, "Changed", entry)
-	end
-
-	local sweptProps = entry._sweptProps
-	if not sweptProps then
-		sweptProps = {}
-		entry._sweptProps = sweptProps
-	end
-
-	if not propName then
-		for i = 1, #SWEPT_BLOCKED_PROPS do
-			local p = SWEPT_BLOCKED_PROPS[i]
-			if forceResweep or not sweptProps[p] then
-				sweptProps[p] = true
-				migrateSignalConnections(getRealPropSig(entry, limb, p), p, entry)
-			end
-		end
-	else
-		local canon = PROP_ALIASES[propName] or propName
-		if LIMB_PROPS[canon] and (forceResweep or not sweptProps[canon]) then
-			sweptProps[canon] = true
-			migrateSignalConnections(getRealPropSig(entry, limb, canon), canon, entry)
-		end
-	end
-end
-
-local function collectTempDisabled(realSignal, bucket)
+local function collectTempDisabled(realSignal, bucket, tempSet)
 	if not realSignal then return bucket end
 	local conns = getconnections(realSignal)
 	for i = 1, #conns do
@@ -765,6 +659,9 @@ local function collectTempDisabled(realSignal, bucket)
 				else
 					if not bucket then bucket = {} end
 					bucket[#bucket + 1] = conn
+					if tempSet then
+						tempSet[conn] = true
+					end
 				end
 			end
 		end
@@ -773,33 +670,40 @@ local function collectTempDisabled(realSignal, bucket)
 end
 
 local function beginSuppressedWrite(entry, limb, propName)
-	if not (hasGetconnections and entry and limb) then return nil end
-	if limbData._hooksV2Installed then
-		sweepEntrySignals(entry, limb, propName, true)
-		return nil
+	if not (hasGetconnections and entry and limb) then return nil, nil end
+	local tempSet = entry._tempDisabledSet
+	if not tempSet then
+		tempSet = setmetatable({}, { __mode = "k" })
+		entry._tempDisabledSet = tempSet
 	end
 
-	local bucket = collectTempDisabled(entry._realChangedSig, nil)
+	local bucket = collectTempDisabled(entry._realChangedSig, nil, tempSet)
 	if not propName then
 		for i = 1, #SWEPT_BLOCKED_PROPS do
-			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket)
+			bucket = collectTempDisabled(getRealPropSig(entry, limb, SWEPT_BLOCKED_PROPS[i]), bucket, tempSet)
 		end
 	elseif spoofWriteKeys[propName] then
 		local canon = PROP_ALIASES[propName] or propName
-		bucket = collectTempDisabled(getRealPropSig(entry, limb, canon), bucket)
+		bucket = collectTempDisabled(getRealPropSig(entry, limb, canon), bucket, tempSet)
 	end
-	return bucket
+	return bucket, tempSet
 end
 
-local function reenableBatch(list)
+local function reenableBatch(list, tempSet)
 	for i = 1, #list do
-		pcall(list[i].Enable, list[i])
+		local conn = list[i]
+		if tempSet then
+			tempSet[conn] = nil
+		end
+		if conn.Connected ~= false then
+			pcall(conn.Enable, conn)
+		end
 	end
 end
 
-local function endSuppressedWrite(tempDisabled)
+local function endSuppressedWrite(tempDisabled, tempSet)
 	if tempDisabled then
-		task.defer(reenableBatch, tempDisabled)
+		task.defer(reenableBatch, tempDisabled, tempSet)
 	end
 end
 
@@ -813,19 +717,19 @@ local function capturePhysicsSnapshot(entry, limb)
 end
 
 local function setLimbPropSuppressed(entry, limb, propName, value)
-	local temp = beginSuppressedWrite(entry, limb, propName)
+	local temp, tempSet = beginSuppressedWrite(entry, limb, propName)
 	entry._internalWrite = true
 	limb[propName] = value
 	entry._internalWrite = false
-	endSuppressedWrite(temp)
+	endSuppressedWrite(temp, tempSet)
 end
 
 local function runSuppressedMultiWrite(entry, limb, fn)
-	local temp = beginSuppressedWrite(entry, limb, nil)
+	local temp, tempSet = beginSuppressedWrite(entry, limb, nil)
 	entry._internalWrite = true
 	fn(entry, limb)
 	entry._internalWrite = false
-	endSuppressedWrite(temp)
+	endSuppressedWrite(temp, tempSet)
 end
 
 local function rawRestoreBody(entry, limb)
@@ -856,86 +760,11 @@ local function restoreEntryRawProps(entry, limb)
 	runSuppressedMultiWrite(entry, limb, rawRestoreBody)
 end
 
-local function reenableAndResweep(disabledConns, limb)
-	local prevId = beginElevated()
-	for i = 1, #disabledConns do
-		pcall(disabledConns[i].Enable, disabledConns[i])
-	end
-	local activeEntry = limb and limbBlocked[limb]
-	if activeEntry then
-		sweepEntrySignals(activeEntry, limb, nil, true)
-	end
-	endElevated(prevId)
-end
-
-local function cleanupEntrySignals(entry, limb, limbAlive)
-	local realSignals = entry._realSignals
-	if realSignals then
-		for _, be in realSignals do
-			be:Destroy()
-		end
-		entry._realSignals = nil
-	end
-	entry._customSignals   = nil
-	entry._migratedFns     = nil
+local function cleanupEntrySignals(entry)
 	entry._realChangedSig  = nil
 	entry._realPropSigs    = nil
-	entry._changedSwept    = nil
-	entry._sweptProps      = nil
-	entry._disabledConnSet = nil
-
-	local disabledConns = entry._disabledConns
-	entry._disabledConns = nil
-	if disabledConns then
-		if limbAlive then
-			if task.delay then
-				task.delay(0.05, reenableAndResweep, disabledConns, limb)
-			else
-				task.defer(function()
-					task.defer(reenableAndResweep, disabledConns, limb)
-				end)
-			end
-		else
-			for i = 1, #disabledConns do
-				pcall(disabledConns[i].Disconnect, disabledConns[i])
-			end
-		end
-	end
+	entry._tempDisabledSet = nil
 end
-
-limbData._getPropSigHandler = hideStackFn(function(inst, prop)
-	local data = limbBlocked[inst]
-	if data and not data._internalWrite and type(prop) == "string" and (not hasCheckcaller or not checkcaller()) then
-		local clean = normalizeSpoofKey(prop)
-		local canon = PROP_ALIASES[clean] or clean
-		if LIMB_PROPS[canon] then
-			sweepEntrySignals(data, inst, canon, false)
-			local sig = getOrCreateSignalPair(data, canon)
-			if sig then
-				return true, sig
-			end
-		end
-	end
-	return false, nil
-end)
-
-local function rawGetPropChangedSigHook(...)
-	local inst, prop = ...
-	if limbData._active then
-		local handler = limbData._getPropSigHandler
-		if handler then
-			local hit, sig = handler(inst, prop)
-			if hit then
-				return sig
-			end
-		end
-	end
-	local origFn = limbData._origGetPropSig or rawGetPropChangedSig
-	return origFn(...)
-end
-hideStackFn(rawGetPropChangedSigHook)
-
-local spoofedGetPropChangedSignal = hasGetPropSig and wrapC(rawGetPropChangedSigHook) or nil
 
 limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
 	if data._internalWrite then
@@ -957,15 +786,7 @@ limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
 		end
 		tag = mapped
 	end
-	if tag == READ_SPECIAL_CHANGED then
-		sweepEntrySignals(data, data.Limb, nil, false)
-		local sig = getOrCreateSignalPair(data, "Changed")
-		if sig then
-			return true, sig
-		end
-	elseif tag == READ_SPECIAL_PROP_SIG and spoofedGetPropChangedSignal then
-		return true, spoofedGetPropChangedSignal
-	elseif tag == READ_SPECIAL_COM then
+	if tag == READ_SPECIAL_COM then
 		local limb   = data.Limb
 		local offset = data.OriginalCOMOffset
 		if limb and limb.Parent ~= nil and offset then
@@ -981,19 +802,34 @@ limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag)
 	return false, nil
 end)
 
-local applySpoofedWriteSignals = hideStackFn(function(limb, data, canon)
-	sweepEntrySignals(data, limb, canon, false)
-	local real = data._realSignals
-	if real then
-		local sig = real[canon]
-		if sig then
-			sig:Fire()
-		end
-		local changed = real.Changed
-		if changed then
-			changed:Fire(canon)
+local function fireSignalConnections(realSignal, tempSet, ...)
+	if not (hasGetconnections and realSignal) then return end
+	local ok, conns = pcall(getconnections, realSignal)
+	if not ok or type(conns) ~= "table" then return end
+
+	for i = 1, #conns do
+		local conn = conns[i]
+		if conn.ForeignState ~= true and conn.LuaConnection ~= false then
+			local fn = conn.Function
+			if not (fn and ownWatchCallbacks[fn]) then
+				if conn.Enabled then
+					if type(conn.Fire) == "function" then
+						pcall(conn.Fire, conn, ...)
+					elseif type(fn) == "function" then
+						task.spawn(fn, ...)
+					end
+				elseif tempSet and tempSet[conn] and type(fn) == "function" then
+					task.spawn(fn, ...)
+				end
+			end
 		end
 	end
+end
+
+local applySpoofedWriteSignals = hideStackFn(function(limb, data, canon)
+	local tempSet = data._tempDisabledSet
+	fireSignalConnections(getRealPropSig(data, limb, canon), tempSet)
+	fireSignalConnections(data._realChangedSig, tempSet, canon)
 end)
 
 limbData._writeSpoof = hideStackFn(function(limb, data, clean, value, orig)
@@ -1018,8 +854,16 @@ limbData._writeSpoof = hideStackFn(function(limb, data, clean, value, orig)
 		data[orig] = value
 		return false
 	end
-	if data[orig] == value then
+	local prevVal = data[orig]
+	if prevVal == value then
 		return true
+	end
+	if canon == "Size" and type(data.OriginalMass) == "number" and typeof(prevVal) == "Vector3" then
+		local oldVol = prevVal.X * prevVal.Y * prevVal.Z
+		local newVol = value.X * value.Y * value.Z
+		if oldVol > 0 and newVol > 0 then
+			data.OriginalMass = data.OriginalMass * (newVol / oldVol)
+		end
 	end
 	data[orig] = value
 
@@ -1157,43 +1001,6 @@ if hasCheckcaller and not limbData._hooksV2Installed then
 	end
 end
 
-if hasCheckcaller and hasGetPropSig and spoofedGetPropChangedSignal and not limbData._propSigHookInstalled then
-	local propSigHooked = false
-	if hasOthHook and executorName ~= "potassium" then
-		local okH, origSig = pcall(othHookFn, rawGetPropChangedSig, rawGetPropChangedSigHook)
-		if okH and origSig then
-			limbData._origGetPropSig = origSig
-			local okTest, testSig = pcall(game.GetPropertyChangedSignal, Workspace, "Name")
-			if okTest and typeof(testSig) == "RBXScriptSignal" then
-				propSigHooked = true
-			else
-				limbData._origGetPropSig = rawGetPropChangedSig
-				if othUnhookFn then
-					pcall(othUnhookFn, rawGetPropChangedSig, rawGetPropChangedSigHook)
-				end
-			end
-		end
-	end
-
-	if not propSigHooked and hasHookfunction then
-		local okH, origSig = pcall(hookfunction, rawGetPropChangedSig, spoofedGetPropChangedSignal)
-		if okH and origSig then
-			limbData._origGetPropSig = origSig
-			local okTest, testSig = pcall(game.GetPropertyChangedSignal, Workspace, "Name")
-			if okTest and typeof(testSig) == "RBXScriptSignal" then
-				propSigHooked = true
-			else
-				pcall(hookfunction, rawGetPropChangedSig, origSig)
-				limbData._origGetPropSig = rawGetPropChangedSig
-			end
-		end
-	end
-
-	if propSigHooked then
-		limbData._propSigHookInstalled = true
-	end
-end
-
 local function recalcEntryDistFields(entry, rangeMult)
 	local radius = entry.LimbRadius
 	if not radius then return end
@@ -1274,17 +1081,7 @@ local function stepToSizeAndBound(entry, step)
 end
 
 local function writeLimbSize(entry, limb, targetSize, boundState, step)
-	if limbData._hooksV2Installed then
-		if hasGetconnections then
-			migrateSignalConnections(entry._realChangedSig, "Changed", entry)
-			migrateSignalConnections(getRealPropSig(entry, limb, "Size"), "Size", entry)
-		end
-		entry._internalWrite = true
-		limb.Size            = targetSize
-		entry._internalWrite = false
-	else
-		setLimbPropSuppressed(entry, limb, "Size", targetSize)
-	end
+	setLimbPropSuppressed(entry, limb, "Size", targetSize)
 	entry.TargetSize   = targetSize
 	entry._appliedSize = targetSize
 	entry._scaleBound  = boundState
@@ -1357,7 +1154,7 @@ function LimbExtender:_saveEntryData(char, limb)
 				restoreEntryRawProps(entry, prevLimb)
 			end
 			limbBlocked[prevLimb] = nil
-			cleanupEntrySignals(entry, prevLimb, prevAlive)
+			cleanupEntrySignals(entry)
 		end
 		entry._appliedSize = nil
 		entry._scaleBound  = nil
@@ -1398,13 +1195,7 @@ function LimbExtender:_saveEntryData(char, limb)
 			_watchConn                   = nil,
 			_realChangedSig              = false,
 			_realPropSigs                = nil,
-			_customSignals               = nil,
-			_realSignals                 = nil,
-			_migratedFns                 = nil,
-			_disabledConns               = nil,
-			_disabledConnSet             = nil,
-			_changedSwept                = nil,
-			_sweptProps                  = nil,
+			_tempDisabledSet             = nil,
 		}
 		cache[char] = entry
 		local count = self._cacheCount + 1
@@ -1712,7 +1503,7 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 		limbBlocked[entry.Limb] = nil
 	end
 
-	cleanupEntrySignals(entry, targetLimb, limbAlive)
+	cleanupEntrySignals(entry)
 
 	cache[char] = nil
 	local idx   = self._cacheIndex[char]
