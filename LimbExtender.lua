@@ -69,12 +69,8 @@ end
 
 local executorName = string.lower(type(identifyexecutor) == "function" and identifyexecutor() or "")
 
-local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity
-	or (type(syn) == "table" and type(syn.get_thread_identity) == "function" and syn.get_thread_identity)
-	or nil
-local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity
-	or (type(syn) == "table" and type(syn.set_thread_identity) == "function" and syn.set_thread_identity)
-	or nil
+local getIdentityFn = type(getthreadidentity) == "function" and getthreadidentity or nil
+local setIdentityFn = type(setthreadidentity) == "function" and setthreadidentity or nil
 local hasThreadIdentity = getIdentityFn ~= nil and setIdentityFn ~= nil
 local executorIdentity  = nil
 local fastIdentity      = false
@@ -274,62 +270,44 @@ local function sanitizePropValue(canonProp, value)
 end
 
 local REMOTE_URLS = {
-	ESP = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/esp/SIXSEVENESP.lua",
-		"https://api.rubis.app/v2/scrap/qghKmrRhRUfwDnee/raw",
-	},
-	CHAMS = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/esp/chams.lua",
-	},
-	MANAGER = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/manager/manager.lua",
-		"https://api.rubis.app/v2/scrap/HzetRxF1iap9sgRF/raw",
-	},
+	ESP     = "https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/esp/SIXSEVENESP.lua",
+	CHAMS   = "https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/esp/chams.lua",
+	MANAGER = "https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/manager/manager.lua",
 }
 
 local GAME_SCRIPT_URLS = {
-	[1054526971] = {
-		"https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/games/brm5.lua",
-	},
+	[1054526971] = "https://raw.githubusercontent.com/AAPVdev/scripts/refs/heads/main/games/brm5.lua",
 }
 
 local SCHEMA = {
-	TARGET_LIMB                = { default = "Head",  kind = "manager",  manager = "TARGET_LIMB" },
-	LIMB_SIZE                  = { default = 15,      kind = "cosmetic" },
-	LIMB_TRANSPARENCY          = { default = 0.7,     kind = "cosmetic" },
-	LIMB_CAN_COLLIDE           = { default = false,   kind = "cosmetic" },
-	LIMB_CAN_TOUCH             = { default = false,   kind = "cosmetic" },
-	FORCEFIELD_CHECK           = { default = false,   kind = "manager",  manager = "FORCEFIELD_CHECK" },
-	STOP_TRACKING_ON_DEATH     = { default = true,    kind = "manager",  manager = "STOP_TRACKING_ON_DEATH" },
-	DEATH_DETECT_METHOD        = { default = "Health", kind = "manager", manager = "DEATH_DETECT_METHOD" },
-	REQUIRE_ANCHOR             = { default = true,    kind = "manager",  manager = "REQUIRE_ANCHOR" },
-	NPC_REQUIRE_HUMANOID       = { default = true,    kind = "manager",  manager = "NPC_REQUIRE_HUMANOID" },
-	NPC_DETECTION_MODE         = { default = "Humanoid", kind = "manager", manager = "NPC_DETECTION_MODE" },
-	CUSTOM_HEALTH_CHECK        = { default = nil,     kind = "manager",  manager = "CUSTOM_HEALTH_CHECK" },
-	CUSTOM_DEATH_EVENTS        = { default = false,   kind = "manager",  manager = "CUSTOM_DEATH_EVENTS" },
-	NPC_SPAWN_WAIT_TIMEOUT     = { default = 5,       kind = "manager",  manager = "NPC_SPAWN_WAIT_TIMEOUT" },
-	WARN_ON_CALLBACK_ERROR     = { default = false,   kind = "manager",  manager = "WARN_ON_CALLBACK_ERROR" },
-	ON_CALLBACK_ERROR          = { default = nil,     kind = "manager",  manager = "ON_CALLBACK_ERROR" },
-	PLAYER_ENABLED             = { default = true,    kind = "manager",  manager = "PLAYER_ENABLED" },
-	NPC_ENABLED                = { default = false,   kind = "manager",  manager = "NPC_ENABLED" },
-	NPC_FILTER                 = { default = nil,     kind = "manager",  manager = "NPC_FILTER" },
-	NPC_DIRECTORIES            = { default = {},      kind = "manager",  manager = "NPC_DIRECTORIES" },
-	CUSTOM_CHARACTER_SYSTEM    = { default = false,   kind = "manager",  manager = "CUSTOM_CHARACTER_SYSTEM" },
-	GET_PLAYER_FROM_CHARACTER  = { default = nil,     kind = "manager",  manager = "GET_PLAYER_FROM_CHARACTER" },
+	TARGET_LIMB                = { default = "Head",       kind = "manager",  manager = "TARGET_LIMB" },
+	LIMB_SIZE                  = { default = 15,           kind = "cosmetic" },
+	LIMB_TRANSPARENCY          = { default = 0.7,          kind = "cosmetic" },
+	LIMB_CAN_COLLIDE           = { default = false,        kind = "cosmetic" },
+	LIMB_CAN_TOUCH             = { default = false,        kind = "cosmetic" },
+	FORCEFIELD_CHECK           = { default = false,        kind = "manager",  manager = "FORCEFIELD_CHECK" },
+	STOP_TRACKING_ON_DEATH     = { default = true,         kind = "manager",  manager = "STOP_TRACKING_ON_DEATH" },
+	DEATH_DETECT_METHOD        = { default = "Health",     kind = "manager",  manager = "DEATH_DETECT_METHOD" },
+	NPC_DETECTION_MODE         = { default = "Humanoid",   kind = "manager",  manager = "NPC_DETECTION_MODE" },
+	CUSTOM_HEALTH_CHECK        = { default = nil,          kind = "manager",  manager = "CUSTOM_HEALTH_CHECK" },
+	CUSTOM_DEATH_EVENTS        = { default = false,        kind = "manager",  manager = "CUSTOM_DEATH_EVENTS" },
+	NPC_SPAWN_WAIT_TIMEOUT     = { default = 5,            kind = "manager",  manager = "NPC_SPAWN_WAIT_TIMEOUT" },
+	PLAYER_ENABLED             = { default = true,         kind = "manager",  manager = "PLAYER_ENABLED" },
+	NPC_ENABLED                = { default = false,        kind = "manager",  manager = "NPC_ENABLED" },
+	NPC_FILTER                 = { default = nil,          kind = "manager",  manager = "NPC_FILTER" },
+	NPC_DIRECTORIES            = { default = {},           kind = "manager",  manager = "NPC_DIRECTORIES" },
+	CUSTOM_CHARACTER_SYSTEM    = { default = false,        kind = "manager",  manager = "CUSTOM_CHARACTER_SYSTEM" },
+	GET_PLAYER_FROM_CHARACTER  = { default = nil,          kind = "manager",  manager = "GET_PLAYER_FROM_CHARACTER" },
 
-	DYNAMIC_SCALE_ENABLED      = { default = true,    kind = "dynamic" },
-	DYNAMIC_SCALE_RANGE_MULT   = { default = 1.5,     kind = "dynamic" },
-	DYNAMIC_SCALE_UPDATE_RATE  = { default = 8,       kind = "dynamic" },
+	DYNAMIC_SCALE_ENABLED      = { default = true,         kind = "dynamic" },
+	DYNAMIC_SCALE_RANGE_MULT   = { default = 1.5,          kind = "dynamic" },
+	DYNAMIC_SCALE_UPDATE_RATE  = { default = 8,            kind = "dynamic" },
 
-	TEAM_MODE                  = { default = "none",  kind = "manager",  manager = "TEAM_MODE" },
-	TEAM_WHITELIST             = { default = nil,     kind = "manager",  manager = "TEAM_WHITELIST" },
-	TEAM_BLACKLIST             = { default = nil,     kind = "manager",  manager = "TEAM_BLACKLIST" },
-	TEAM_CUSTOM_CHECK          = { default = nil,     kind = "manager",  manager = "TEAM_CUSTOM_CHECK" },
-	PLAYER_WHITELIST           = { default = nil,     kind = "manager",  manager = "PLAYER_WHITELIST" },
-	PLAYER_BLACKLIST           = { default = nil,     kind = "manager",  manager = "PLAYER_BLACKLIST" },
-	NAME_PATTERN               = { default = nil,     kind = "manager",  manager = "NAME_PATTERN" },
-	DISPLAY_NAME_PATTERN       = { default = nil,     kind = "manager",  manager = "DISPLAY_NAME_PATTERN" },
-	PLAYER_FILTER              = { default = nil,     kind = "manager",  manager = "PLAYER_FILTER" },
+	TEAM_MODE                  = { default = "none",       kind = "manager",  manager = "TEAM_MODE" },
+	TEAM_WHITELIST             = { default = nil,          kind = "manager",  manager = "TEAM_WHITELIST" },
+	TEAM_BLACKLIST             = { default = nil,          kind = "manager",  manager = "TEAM_BLACKLIST" },
+	PLAYER_WHITELIST           = { default = nil,          kind = "manager",  manager = "PLAYER_WHITELIST" },
+	PLAYER_BLACKLIST           = { default = nil,          kind = "manager",  manager = "PLAYER_BLACKLIST" },
 
 	ESP                        = { default = true,                            kind = "esp" },
 	ESP_COLOR                  = { default = Color3.fromRGB(255, 50, 50),     kind = "esp" },
@@ -442,7 +420,10 @@ local function resolveSizeVector(sizeVal)
 	return Vector3.new(n, n, n)
 end
 
-local function resolveCharacterRoot(char)
+local FOV_DIAGONAL = Enum.FieldOfViewMode.Diagonal
+local FOV_MAX_AXIS = Enum.FieldOfViewMode.MaxAxis
+
+local function resolveCharacterRoot(char, allowFallbackSearch)
 	if not char or not char.Parent then return nil end
 	local primary = char.PrimaryPart
 	if primary and primary.Parent ~= nil and primary:IsA("BasePart") then
@@ -454,8 +435,41 @@ local function resolveCharacterRoot(char)
 			return part
 		end
 	end
-	return char:FindFirstChildWhichIsA("BasePart", true)
+	if allowFallbackSearch ~= false then
+		return char:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
 end
+
+local function disconnectList(conns)
+	if not conns then return end
+	for i = 1, #conns do
+		local conn = conns[i]
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+end
+
+local function computeFocalLength(vpX, vpY, fov, fovMode)
+	local halfTan = math.tan(math.rad(math.clamp(fov or 70, 1, 179) * 0.5))
+	local refAxis = vpY
+	if fovMode == FOV_DIAGONAL then
+		refAxis = math.sqrt(vpX * vpX + vpY * vpY)
+	elseif fovMode == FOV_MAX_AXIS then
+		refAxis = math.max(vpX, vpY)
+	end
+	return halfTan > 0 and ((refAxis * 0.5) / halfTan) or 500
+end
+
+limbData.util = {
+	HideStackFn          = hideStackFn,
+	CloneDeep            = cloneDeep,
+	IsEmptyList          = isEmptyList,
+	DisconnectList       = disconnectList,
+	ResolveCharacterRoot = resolveCharacterRoot,
+	ComputeFocalLength   = computeFocalLength,
+}
 
 local function resolveUpdateInterval(rate)
 	local r = tonumber(rate)
@@ -463,6 +477,7 @@ local function resolveUpdateInterval(rate)
 end
 
 local function fetchAndCompileURL(url)
+	if not (hasLoadstring and hasHttpGet and type(url) == "string") then return nil end
 	local okFetch, source = pcall(httpGetFn, game, url)
 	if okFetch and type(source) == "string" and source ~= "" then
 		local okCompile, fn = pcall(loadstring, source)
@@ -473,26 +488,12 @@ local function fetchAndCompileURL(url)
 	return nil
 end
 
-local function fetchCompiledFromURLs(urlList)
-	if not (hasLoadstring and hasHttpGet) then return nil end
-	for i = 1, #urlList do
-		local fn = fetchAndCompileURL(urlList[i])
-		if fn then
-			return fn
-		end
-	end
-	return nil
-end
-
-local function tryLoadFromURLs(urlList, requireResult, ...)
-	if not (hasLoadstring and hasHttpGet) then return false, nil end
-	for i = 1, #urlList do
-		local fn = fetchAndCompileURL(urlList[i])
-		if fn then
-			local okRun, result = pcall(fn, ...)
-			if okRun and (not requireResult or result) then
-				return true, result
-			end
+local function tryLoadURL(url, requireResult, ...)
+	local fn = fetchAndCompileURL(url)
+	if fn then
+		local okRun, result = pcall(fn, ...)
+		if okRun and (not requireResult or result) then
+			return true, result
 		end
 	end
 	return false, nil
@@ -528,12 +529,12 @@ local function ensureRemoteModule(cacheKey, skipSet)
 	if limbData[cacheKey] then return limbData[cacheKey] end
 	if skipSet and skipSet[cacheKey] then return nil end
 
-	local urls = REMOTE_URLS[cacheKey]
-	if not urls then return nil end
+	local url = REMOTE_URLS[cacheKey]
+	if not url then return nil end
 
 	runSingleFlight("mod:" .. cacheKey, function()
 		if not limbData[cacheKey] then
-			local ok, mod = tryLoadFromURLs(urls, true)
+			local ok, mod = tryLoadURL(url, true)
 			if ok and mod then
 				limbData[cacheKey] = mod
 			end
@@ -547,12 +548,12 @@ local function ensureGameScriptFn(gameId, skipSet)
 	if gameScriptFns[gameId] then return gameScriptFns[gameId] end
 	if skipSet and skipSet[gameId] then return nil end
 
-	local urls = GAME_SCRIPT_URLS[gameId]
-	if not urls then return nil end
+	local url = GAME_SCRIPT_URLS[gameId]
+	if not url then return nil end
 
 	runSingleFlight("game:" .. tostring(gameId), function()
 		if not gameScriptFns[gameId] then
-			local fn = fetchCompiledFromURLs(urls)
+			local fn = fetchAndCompileURL(url)
 			if fn then
 				gameScriptFns[gameId] = fn
 			end
@@ -1249,8 +1250,6 @@ function LimbExtender:_updateLocalCharacter()
 	self._localChar = char
 	if self._manager and type(self._manager.GetLocalAnchor) == "function" then
 		self._localHRP = self._manager:GetLocalAnchor()
-	elseif self._managerModule and type(self._managerModule.ResolveCharacterRoot) == "function" then
-		self._localHRP = self._managerModule.ResolveCharacterRoot(char)
 	else
 		self._localHRP = resolveCharacterRoot(char)
 	end
@@ -1277,8 +1276,7 @@ function LimbExtender:_getLocalPosition()
 	end
 	local char = self._localChar
 	if char and char.Parent then
-		local resolveFn = (self._managerModule and self._managerModule.ResolveCharacterRoot) or resolveCharacterRoot
-		hrp = resolveFn(char)
+		hrp = resolveCharacterRoot(char)
 		self._localHRP = hrp
 		if hrp and hrp.Parent then
 			return hrp.Position
@@ -2401,81 +2399,68 @@ function LimbExtender:Get(key)
 	return type(val) == "table" and cloneDeep(val) or val
 end
 
-function LimbExtender:AddDirectory(dir)
-	if self._destroyed then return end
+function LimbExtender:_callManager(method, ...)
+	if self._destroyed or not self._manager then return nil end
+	local fn = self._manager[method]
+	if type(fn) ~= "function" then return nil end
 	local prevId = beginElevated()
-	self._manager:AddDirectory(dir)
-	self:_syncDirectoriesFromManager()
+	local res    = fn(self._manager, ...)
 	endElevated(prevId)
+	return res
+end
+
+function LimbExtender:AddDirectory(dir)
+	self:_callManager("AddDirectory", dir)
+	if not self._destroyed then
+		local prevId = beginElevated()
+		self:_syncDirectoriesFromManager()
+		endElevated(prevId)
+	end
 end
 
 function LimbExtender:RemoveDirectory(dir)
-	if self._destroyed then return end
-	local prevId = beginElevated()
-	self._manager:RemoveDirectory(dir)
-	self:_syncDirectoriesFromManager()
-	endElevated(prevId)
+	self:_callManager("RemoveDirectory", dir)
+	if not self._destroyed then
+		local prevId = beginElevated()
+		self:_syncDirectoriesFromManager()
+		endElevated(prevId)
+	end
 end
 
 function LimbExtender:GetDirectories()
-	if self._destroyed then return {} end
-	local prevId = beginElevated()
-	local dirs = self._manager:GetDirectories()
-	endElevated(prevId)
+	local dirs = self:_callManager("GetDirectories")
 	return type(dirs) == "table" and table.clone(dirs) or {}
 end
 
 function LimbExtender:RegisterPlayerCharacter(player, model)
-	if self._destroyed then return end
-	local prevId = beginElevated()
-	self._manager:RegisterPlayerCharacter(player, model)
-	endElevated(prevId)
+	self:_callManager("RegisterPlayerCharacter", player, model)
 end
 
 function LimbExtender:UnregisterPlayerCharacter(player, model)
-	if self._destroyed then return end
-	local prevId = beginElevated()
-	self._manager:UnregisterPlayerCharacter(player, model)
-	endElevated(prevId)
+	self:_callManager("UnregisterPlayerCharacter", player, model)
 end
 
 function LimbExtender:SetTargetDead(model, isDead)
-	if self._destroyed then return end
-	if self._manager and type(self._manager.SetTargetDead) == "function" then
-		local prevId = beginElevated()
-		self._manager:SetTargetDead(model, isDead)
-		endElevated(prevId)
-	end
+	self:_callManager("SetTargetDead", model, isDead)
 end
 
 function LimbExtender:ReevaluateNPC(model)
-	if self._destroyed then return end
-	if self._manager and type(self._manager.ReevaluateNPC) == "function" then
-		local prevId = beginElevated()
-		self._manager:ReevaluateNPC(model)
-		endElevated(prevId)
-	end
+	self:_callManager("ReevaluateNPC", model)
 end
 
 function LimbExtender:NewConnectionManager()
 	local mod = self._managerModule
-	if mod and mod.ConnectionManager then
-		return mod.ConnectionManager.new()
-	end
-	return nil
+	return mod and mod.ConnectionManager.new() or nil
 end
 
 function LimbExtender:NormalizeDirectoryPath(path)
 	local mod = self._managerModule
-	if mod and type(mod.NormalizeDirectoryPath) == "function" then
-		return mod.NormalizeDirectoryPath(path)
-	end
-	return tostring(path or "")
+	return mod and mod.NormalizeDirectoryPath(path) or tostring(path or "")
 end
 
 function LimbExtender:IsLiveInstance(inst)
 	local mod = self._managerModule
-	if mod and type(mod.IsLiveInstance) == "function" then
+	if mod and mod.IsLiveInstance then
 		return mod.IsLiveInstance(inst)
 	end
 	return typeof(inst) == "Instance" and inst.Parent ~= nil and inst:IsDescendantOf(game)
