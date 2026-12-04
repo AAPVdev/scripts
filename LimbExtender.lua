@@ -695,9 +695,7 @@ local function reenableBatch(list, tempSet)
 		if tempSet then
 			tempSet[conn] = nil
 		end
-		if conn.Connected ~= false then
-			pcall(conn.Enable, conn)
-		end
+		pcall(conn.Enable, conn)
 	end
 end
 
