@@ -823,10 +823,7 @@ local okBoot, bootErr = pcall(function()
 			end)
 		createSlider(Tabs.Hitbox, "Limb Size", "LIMB_SIZE", { 1, 30 }, 0.5, "", 15)
 		createSlider(Tabs.Hitbox, "Limb Transparency", "LIMB_TRANSPARENCY", { 0, 1 }, 0.05, "", 0.7)
-		createToggleRow(Tabs.Hitbox, {
-			{ name = "Limb Collisions", flag = "LIMB_CAN_COLLIDE", default = false },
-			{ name = "Limb CanTouch",   flag = "LIMB_CAN_TOUCH",   default = false },
-		})
+		createToggle(Tabs.Hitbox, "Limb CanTouch", "LIMB_CAN_TOUCH", false)
 
 		Tabs.Hitbox:CreateDivider({ text = "Scaling" })
 		Tabs.Hitbox:CreateSection({ name = "Proximity Shrink" })
