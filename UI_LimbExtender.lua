@@ -1477,7 +1477,7 @@ local okBoot, bootErr = pcall(function()
 			-- Extender
 			createSidebarSection("Extender")
 			Tabs.Hitbox  = createTab("Hitbox")
-			Tabs.Filters = createTab("Filters")
+			Tabs.Players = createTab("Players")
 			Tabs.NPCs    = createTab("NPCs")
 
 			-- Hitbox tab
@@ -1544,13 +1544,13 @@ local okBoot, bootErr = pcall(function()
 			shrinkRateSlider  = createSlider(Tabs.Hitbox, "Update Rate", "DYNAMIC_SCALE_UPDATE_RATE", { 5, 60 }, 1, "Hz", 8, "How often proximity scaling recalculates per second")
 			syncShrinkLocks(ctrl:Get("DYNAMIC_SCALE_ENABLED") ~= false)
 
-			-- Filters tab
-			createSection(Tabs.Filters, "Target Rules")
+			createDivider(Tabs.Hitbox, "Targeting")
+			createSection(Tabs.Hitbox, "Target Rules")
 			local deathMethodDropdown
 			local function syncDeathLock(enabled)
 				setElementLocked(deathMethodDropdown, not enabled, "Enable Ignore Dead Targets")
 			end
-			createToggleRow(Tabs.Filters, {
+			createToggleRow(Tabs.Hitbox, {
 				{ name = "ForceField Check",    flag = "FORCEFIELD_CHECK",       default = false },
 				{
 					name     = "Ignore Dead Targets",
@@ -1566,44 +1566,14 @@ local okBoot, bootErr = pcall(function()
 			local deathMethodOptions, deathOptionToMethod, defaultDeathLabel = buildLabeledDropdownOptions(
 				DEATH_METHODS, ctrl:Get("DEATH_DETECT_METHOD") or "Health", "Health"
 			)
-			deathMethodDropdown = createDropdown(Tabs.Filters, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
+			deathMethodDropdown = createDropdown(Tabs.Hitbox, "Death Detection", "DEATH_DETECT_METHOD", deathMethodOptions, defaultDeathLabel, false, function(selected)
 				ctrl:Set("DEATH_DETECT_METHOD", deathOptionToMethod[selected] or "Health")
 			end, nil, "Choose whether dead targets are detected via Health == 0 or Humanoid.Died")
 			syncDeathLock(ctrl:Get("STOP_TRACKING_ON_DEATH") ~= false)
 
-			createSection(Tabs.Filters, "Teams")
-			local function syncTeamLocks(mode)
-				setElementLocked(uiLE.whitelistTeamsDropdown, mode ~= "whitelist", "Set Team Filter to Whitelist")
-				setElementLocked(uiLE.blacklistTeamsDropdown, mode ~= "blacklist", "Set Team Filter to Blacklist")
-			end
-			local teamModeOptions, teamOptionToMode, defaultTeamLabel = buildLabeledDropdownOptions(
-				TEAM_MODES, ctrl:Get("TEAM_MODE") or "none", "None"
-			)
-			createDropdown(Tabs.Filters, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
-				local mode = teamOptionToMode[selected] or "none"
-				ctrl:Set("TEAM_MODE", mode)
-				syncTeamLocks(mode)
-			end, nil, "Filter targets by team relation, whitelist, or blacklist")
-
-			local savedTeamWhitelist = ctrl:Get("TEAM_WHITELIST") or {}
-			local savedTeamBlacklist = ctrl:Get("TEAM_BLACKLIST") or {}
-			local teamOptions        = mergeSavedStringsIntoOptions(
-				scannedTeams, savedTeamWhitelist, savedTeamBlacklist, NO_TEAMS_PLACEHOLDER
-			)
-
-			uiLE.whitelistTeamsDropdown = createDropdown(Tabs.Filters, "Whitelist Teams", "TEAM_WHITELIST_DROPDOWN",
-				teamOptions, savedTeamWhitelist, true, function(selected)
-					ctrl:Set("TEAM_WHITELIST", selected)
-				end, NO_TEAMS_PLACEHOLDER)
-
-			uiLE.blacklistTeamsDropdown = createDropdown(Tabs.Filters, "Blacklist Teams", "TEAM_BLACKLIST_DROPDOWN",
-				teamOptions, savedTeamBlacklist, true, function(selected)
-					ctrl:Set("TEAM_BLACKLIST", selected)
-				end, NO_TEAMS_PLACEHOLDER)
-			syncTeamLocks(ctrl:Get("TEAM_MODE") or "none")
-
-			createSection(Tabs.Filters, "Players")
-			createToggle(Tabs.Filters, "Players", "PLAYER_ENABLED", true)
+			-- Players tab
+			createSection(Tabs.Players, "Players")
+			createToggle(Tabs.Players, "Players", "PLAYER_ENABLED", true)
 			if #scannedPlayers == 0 and next(nameToUserId) == nil then
 				scanPlayers()
 			end
@@ -1645,15 +1615,46 @@ local okBoot, bootErr = pcall(function()
 				return entries
 			end
 
-			uiLE.whitelistPlayersDropdown = createDropdown(Tabs.Filters, "Whitelist Players", "PLAYER_WHITELIST_DROPDOWN",
+			uiLE.whitelistPlayersDropdown = createDropdown(Tabs.Players, "Whitelist Players", "PLAYER_WHITELIST_DROPDOWN",
 				playerOptions, savedPlayerWhitelistNames, true, function(selectedNames)
 					ctrl:Set("PLAYER_WHITELIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
 
-			uiLE.blacklistPlayersDropdown = createDropdown(Tabs.Filters, "Blacklist Players", "PLAYER_BLACKLIST_DROPDOWN",
+			uiLE.blacklistPlayersDropdown = createDropdown(Tabs.Players, "Blacklist Players", "PLAYER_BLACKLIST_DROPDOWN",
 				playerOptions, savedPlayerBlacklistNames, true, function(selectedNames)
 					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
+
+			createSection(Tabs.Players, "Teams")
+			local function syncTeamLocks(mode)
+				setElementLocked(uiLE.whitelistTeamsDropdown, mode ~= "whitelist", "Set Team Filter to Whitelist")
+				setElementLocked(uiLE.blacklistTeamsDropdown, mode ~= "blacklist", "Set Team Filter to Blacklist")
+			end
+			local teamModeOptions, teamOptionToMode, defaultTeamLabel = buildLabeledDropdownOptions(
+				TEAM_MODES, ctrl:Get("TEAM_MODE") or "none", "None"
+			)
+			createDropdown(Tabs.Players, "Team Filter", "TEAM_MODE", teamModeOptions, defaultTeamLabel, false, function(selected)
+				local mode = teamOptionToMode[selected] or "none"
+				ctrl:Set("TEAM_MODE", mode)
+				syncTeamLocks(mode)
+			end, nil, "Filter targets by team relation, whitelist, or blacklist")
+
+			local savedTeamWhitelist = ctrl:Get("TEAM_WHITELIST") or {}
+			local savedTeamBlacklist = ctrl:Get("TEAM_BLACKLIST") or {}
+			local teamOptions        = mergeSavedStringsIntoOptions(
+				scannedTeams, savedTeamWhitelist, savedTeamBlacklist, NO_TEAMS_PLACEHOLDER
+			)
+
+			uiLE.whitelistTeamsDropdown = createDropdown(Tabs.Players, "Whitelist Teams", "TEAM_WHITELIST_DROPDOWN",
+				teamOptions, savedTeamWhitelist, true, function(selected)
+					ctrl:Set("TEAM_WHITELIST", selected)
+				end, NO_TEAMS_PLACEHOLDER)
+
+			uiLE.blacklistTeamsDropdown = createDropdown(Tabs.Players, "Blacklist Teams", "TEAM_BLACKLIST_DROPDOWN",
+				teamOptions, savedTeamBlacklist, true, function(selected)
+					ctrl:Set("TEAM_BLACKLIST", selected)
+				end, NO_TEAMS_PLACEHOLDER)
+			syncTeamLocks(ctrl:Get("TEAM_MODE") or "none")
 
 			-- NPCs tab
 			createSection(Tabs.NPCs, "Detection")
