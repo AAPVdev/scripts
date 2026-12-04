@@ -1241,12 +1241,13 @@ local okBoot, bootErr = pcall(function()
 				end
 			end
 
-			local function createSlider(tab, name, flag, range, increment, suffix, default, description)
+			local function createSlider(tab, name, flag, range, increment, suffix, default, description, customCallback)
 				local saved = ctrl:Get(flag)
 				local value = saved
 				if value == nil then
 					value = default ~= nil and default or range[1]
 				end
+				local callbackFn = customCallback or function(v) ctrl:Set(flag, v) end
 				if version == 1 then
 					return tab:CreateSlider({
 						Name         = name,
@@ -1255,7 +1256,7 @@ local okBoot, bootErr = pcall(function()
 						Range        = range,
 						Increment    = increment,
 						Suffix       = suffix or "",
-						Callback     = function(v) ctrl:Set(flag, v) end,
+						Callback     = callbackFn,
 					})
 				else
 					return tab:CreateSlider({
@@ -1266,7 +1267,7 @@ local okBoot, bootErr = pcall(function()
 						range       = range,
 						increment   = increment,
 						suffix      = suffix or "",
-						callback    = function(v) ctrl:Set(flag, v) end,
+						callback    = callbackFn,
 					})
 				end
 			end
@@ -1544,8 +1545,7 @@ local okBoot, bootErr = pcall(function()
 			syncShrinkLocks(ctrl:Get("DYNAMIC_SCALE_ENABLED") ~= false)
 
 			-- Filters tab
-			createSection(Tabs.Filters, "Player Rules")
-			createToggle(Tabs.Filters, "Players", "PLAYER_ENABLED", true)
+			createSection(Tabs.Filters, "Target Rules")
 			local deathMethodDropdown
 			local function syncDeathLock(enabled)
 				setElementLocked(deathMethodDropdown, not enabled, "Enable Ignore Dead Targets")
@@ -1603,6 +1603,7 @@ local okBoot, bootErr = pcall(function()
 			syncTeamLocks(ctrl:Get("TEAM_MODE") or "none")
 
 			createSection(Tabs.Filters, "Players")
+			createToggle(Tabs.Filters, "Players", "PLAYER_ENABLED", true)
 			if #scannedPlayers == 0 and next(nameToUserId) == nil then
 				scanPlayers()
 			end
@@ -1653,16 +1654,6 @@ local okBoot, bootErr = pcall(function()
 				playerOptions, savedPlayerBlacklistNames, true, function(selectedNames)
 					ctrl:Set("PLAYER_BLACKLIST", buildUpdatedPlayerEntries(selectedNames))
 				end, NO_PLAYERS_PLACEHOLDER)
-
-			createSection(Tabs.Filters, "Name Patterns")
-			createInput(Tabs.Filters, "Username Pattern", "NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("NAME_PATTERN") or "", function(text)
-				local trimmed = trimPatternInput(text)
-				ctrl:Set("NAME_PATTERN", trimmed ~= "" and trimmed or nil)
-			end, "Lua pattern matched against Player.Name; leave empty to match all")
-			createInput(Tabs.Filters, "Display Name Pattern", "DISPLAY_NAME_PATTERN", "Lua pattern (empty = all)", ctrl:Get("DISPLAY_NAME_PATTERN") or "", function(text)
-				local trimmed = trimPatternInput(text)
-				ctrl:Set("DISPLAY_NAME_PATTERN", trimmed ~= "" and trimmed or nil)
-			end, "Lua pattern matched against Player.DisplayName; leave empty to match all")
 
 			-- NPCs tab
 			createSection(Tabs.NPCs, "Detection")
@@ -1799,10 +1790,7 @@ local okBoot, bootErr = pcall(function()
 				Tabs.ESP = createTab("ESP")
 
 				createSection(Tabs.ESP, "General")
-				createToggleRow(Tabs.ESP, {
-					{ name = "Enabled",             flag = "ESP",              default = true },
-					{ name = "Filter Local Player", flag = "ESP_FILTER_LOCAL", default = true },
-				})
+				createToggle(Tabs.ESP, "Enabled", "ESP", true)
 
 				local tracerOriginDropdown
 				local offscreenDistSlider
@@ -1868,13 +1856,102 @@ local okBoot, bootErr = pcall(function()
 				createDivider(Tabs.ESP, "Level of Detail")
 				createSection(Tabs.ESP, "Distance Thresholds")
 				createParagraph(Tabs.ESP, "Level of Detail (LOD)",
-					"Targets within Near Distance use Near. " ..
+					"Targets within Near use Near. " ..
 					"Between Near and Medium uses Medium. " ..
-					"Beyond Medium up to Max Distance uses Far.")
-				createSlider(Tabs.ESP, "Near Distance", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set")
-				createSlider(Tabs.ESP, "Medium Distance", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250, "Max studs for the Medium LOD feature set")
-				createSlider(Tabs.ESP, "Max Distance", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500, "Hard cutoff beyond which ESP stops rendering")
-				offscreenDistSlider = createSlider(Tabs.ESP, "Off-Screen Distance", "ESP_OFFSCREEN_MAX_DISTANCE", { 50, 2000 }, 25, "st", 500, "Max studs to draw off-screen arrows (capped by Max Distance)")
+					"Beyond Medium up to Max uses Far.")
+
+				local nearDistSlider, medDistSlider, maxDistSlider
+				local syncingDistances = false
+
+				local function setSliderValue(elem, val)
+					if not elem then return end
+					if type(elem.Set) == "function" then
+						pcall(elem.Set, elem, val)
+					elseif type(elem.SetValue) == "function" then
+						pcall(elem.SetValue, elem, val)
+					end
+				end
+
+				local function getDist(flag, fallback)
+					return tonumber(ctrl:Get(flag)) or fallback
+				end
+
+				local function applySlider(flag, handle, val)
+					ctrl:Set(flag, val)
+					setSliderValue(handle, val)
+				end
+
+				nearDistSlider = createSlider(Tabs.ESP, "Near", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set", function(v)
+					ctrl:Set("ESP_NEAR_DISTANCE", v)
+					if syncingDistances then return end
+					syncingDistances = true
+					local med = getDist("ESP_MEDIUM_DISTANCE", 250)
+					local mx  = getDist("ESP_MAX_DISTANCE", 500)
+					if v > med then
+						med = math.clamp(v, 100, 1000)
+						applySlider("ESP_MEDIUM_DISTANCE", medDistSlider, med)
+					end
+					if med > mx then
+						mx = math.clamp(med, 100, 2000)
+						applySlider("ESP_MAX_DISTANCE", maxDistSlider, mx)
+					end
+					syncingDistances = false
+				end)
+
+				medDistSlider = createSlider(Tabs.ESP, "Medium", "ESP_MEDIUM_DISTANCE", { 100, 1000 }, 10, "st", 250, "Max studs for the Medium LOD feature set", function(v)
+					ctrl:Set("ESP_MEDIUM_DISTANCE", v)
+					if syncingDistances then return end
+					syncingDistances = true
+					local near = getDist("ESP_NEAR_DISTANCE", 100)
+					local mx   = getDist("ESP_MAX_DISTANCE", 500)
+					if v < near then
+						near = math.clamp(v, 50, 500)
+						applySlider("ESP_NEAR_DISTANCE", nearDistSlider, near)
+					end
+					if v > mx then
+						mx = math.clamp(v, 100, 2000)
+						applySlider("ESP_MAX_DISTANCE", maxDistSlider, mx)
+					end
+					syncingDistances = false
+				end)
+
+				maxDistSlider = createSlider(Tabs.ESP, "Max", "ESP_MAX_DISTANCE", { 100, 2000 }, 50, "st", 500, "Hard cutoff beyond which ESP stops rendering", function(v)
+					ctrl:Set("ESP_MAX_DISTANCE", v)
+					if syncingDistances then return end
+					syncingDistances = true
+					local med  = getDist("ESP_MEDIUM_DISTANCE", 250)
+					local near = getDist("ESP_NEAR_DISTANCE", 100)
+					local off  = getDist("ESP_OFFSCREEN_MAX_DISTANCE", 500)
+					if med > v then
+						med = math.clamp(v, 100, 1000)
+						applySlider("ESP_MEDIUM_DISTANCE", medDistSlider, med)
+					end
+					if near > med then
+						near = math.clamp(med, 50, 500)
+						applySlider("ESP_NEAR_DISTANCE", nearDistSlider, near)
+					end
+					if off > v then
+						off = math.clamp(v, 50, 2000)
+						applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, off)
+					end
+					syncingDistances = false
+				end)
+
+				offscreenDistSlider = createSlider(Tabs.ESP, "Off-Screen", "ESP_OFFSCREEN_MAX_DISTANCE", { 50, 2000 }, 25, "st", 500, "Max studs to draw off-screen arrows (capped by Max)", function(v)
+					if syncingDistances then
+						ctrl:Set("ESP_OFFSCREEN_MAX_DISTANCE", v)
+						return
+					end
+					local mx = getDist("ESP_MAX_DISTANCE", 500)
+					if v > mx then
+						syncingDistances = true
+						local clamped = math.clamp(mx, 50, 2000)
+						applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, clamped)
+						syncingDistances = false
+					else
+						ctrl:Set("ESP_OFFSCREEN_MAX_DISTANCE", v)
+					end
+				end)
 				syncOffscreenLock(ctrl:Get("ESP_OFFSCREEN_POINT") ~= false)
 
 				createDivider(Tabs.ESP, "LOD Tiers")
