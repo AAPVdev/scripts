@@ -10,7 +10,7 @@ local Workspace = cloneref(game:GetService("Workspace"))
 local Chams = {}
 
 -- Constants / Config
-local MAX_ACTIVE_HIGHLIGHTS = 31
+local MAX_ACTIVE_HIGHLIGHTS = 62
 local BUDGET_POLL_INTERVAL  = 0.15
 local BUDGET_MIN_STEP_DT    = 0.08
 local SCREEN_MARGIN_FRAC    = 0.15
