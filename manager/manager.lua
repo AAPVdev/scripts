@@ -1763,7 +1763,8 @@ function Manager:_registerNPC(model, dir, isInitialScan, skipHumanoidWatch, isWo
 end
 
 function Manager:_finishRegisterNPC(model, dir, cachedHumanoid, preFiltered)
-	if self._destroyed or not isParented(model) then return end
+	if self._destroyed or not self._running or not self._npcConnsStarted or not self._settings.NPC_ENABLED then return end
+	if not isParented(model) then return end
 	if self._npcSet[model] then return end
 	if not cachedHumanoid then
 		if model == self:GetLocalCharacter() or self:GetPlayerFromCharacter(model) then return end
@@ -2534,7 +2535,7 @@ function Manager:_startNPCTracking()
 end
 
 function Manager:_stopPlayerTracking()
-	if not self._playerConnsStarted then return end
+	if not self._playerConnsStarted and next(self._playerTable) == nil then return end
 	self._playerConnsStarted = false
 	self._playerGeneration   = self._playerGeneration + 1
 
@@ -2565,7 +2566,7 @@ function Manager:_stopPlayerTracking()
 end
 
 function Manager:_stopNPCTracking()
-	if not self._npcConnsStarted then return end
+	if not self._npcConnsStarted and next(self._npcSet) == nil then return end
 	self._npcConnsStarted        = false
 	self._usingFallbackWorkspace = false
 	self._generation             = self._generation + 1
@@ -2871,7 +2872,7 @@ function Manager:RegisterPlayerCharacter(player, model)
 		self:_emitReferenceCharIfChanged()
 	end
 
-	if not self._running or not self._settings.PLAYER_ENABLED then
+	if not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED then
 		return
 	end
 
