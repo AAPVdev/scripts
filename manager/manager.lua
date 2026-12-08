@@ -1846,12 +1846,10 @@ function Manager:_finishRegisterNPC(model, dir, cachedHumanoid, preFiltered)
 	if self._destroyed or not self._running or not self._npcConnsStarted or not self._settings.NPC_ENABLED then return end
 	if not isParented(model) then return end
 	if self._npcSet[model] then return end
-	if not cachedHumanoid then
-		if model == self:GetLocalCharacter() or self:GetPlayerFromCharacter(model) then return end
-	end
+	if model == self:GetLocalCharacter() or self._playerCharSet[model] or self:GetPlayerFromCharacter(model) then return end
 
 	local entry = TargetEntry.new(self, model, nil, dir, cachedHumanoid, preFiltered)
-	if self._destroyed or not self._running or not self._npcConnsStarted then
+	if self._destroyed or not self._running or not self._npcConnsStarted or not self._settings.NPC_ENABLED then
 		entry:Destroy()
 		return
 	end
@@ -2453,9 +2451,10 @@ function Manager:_setCustomCharMapping(player, model)
 end
 
 function Manager:_applyStoredCustomCharacters()
-	if not self._running or not self._settings.PLAYER_ENABLED then return end
+	if not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED then return end
 	local lp = localPlayer
 	for player, model in self._customPlayerChars do
+		if not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED or self._destroyed then return end
 		if not isLiveInstance(player) or not isLiveInstance(model) then
 			self._customPlayerChars[player] = nil
 			if model and self._customCharToPlayer[model] == player then
@@ -2465,7 +2464,11 @@ function Manager:_applyStoredCustomCharacters()
 			local slot = self._playerTable[player]
 			if not slot then
 				slot = PlayerSlot.new(self, player, model)
-				self._playerTable[player] = slot
+				if self._destroyed or not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED or self._playerTable[player] then
+					slot:Destroy()
+				else
+					self._playerTable[player] = slot
+				end
 			else
 				slot:_onCharacterAdded(model)
 			end
@@ -2507,11 +2510,18 @@ function Manager:_rescanCustomPlayers()
 end
 
 function Manager:_createPlayerSlot(player, isCustom)
+	if self._destroyed or not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED then
+		return nil
+	end
 	local initChar = isCustom and self._customPlayerChars[player] or player.Character
 	if initChar and not isLiveInstance(initChar) then
 		initChar = nil
 	end
 	local slot = PlayerSlot.new(self, player, initChar)
+	if self._destroyed or not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED or self._playerTable[player] then
+		slot:Destroy()
+		return nil
+	end
 	self._playerTable[player] = slot
 	return slot
 end
@@ -2582,7 +2592,7 @@ function Manager:_startPlayerTracking()
 	local lp       = localPlayer
 
 	for i = 1, #snapshot do
-		if not self._running or self._destroyed or not self._playerConnsStarted then return end
+		if not self._running or self._destroyed or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED then return end
 		local p = snapshot[i]
 		if p ~= lp and not self._playerTable[p] and isLiveInstance(p) then
 			self:_createPlayerSlot(p, isCustom)
@@ -2602,10 +2612,47 @@ function Manager:_startPlayerTracking()
 	end)
 end
 
+function Manager:_bindNPCDedup()
+	if not self._npcConnections or self._settings.CUSTOM_CHARACTER_SYSTEM then return end
+	local conns = self._npcConnections
+	local lp    = localPlayer
+
+	local function bindPlayer(p)
+		if not p or p == lp then return end
+		if p.Character then
+			self:_unregisterNPC(p.Character)
+		end
+		conns:Connect(p:GetPropertyChangedSignal("Character"), function()
+			if self._destroyed or not self._running or not self._npcConnsStarted then return end
+			if p.Character then
+				self:_unregisterNPC(p.Character)
+			end
+		end, p)
+	end
+
+	conns:Connect(Players.PlayerAdded, function(p)
+		if self._destroyed or not self._running or not self._npcConnsStarted then return end
+		bindPlayer(p)
+	end, "NPCDedupPlayerAdded")
+
+	conns:Connect(Players.PlayerRemoving, function(p)
+		conns:Disconnect(p)
+	end, "NPCDedupPlayerRemoving")
+
+	local snapshot = Players:GetPlayers()
+	for i = 1, #snapshot do
+		if not self._running or self._destroyed or not self._npcConnsStarted then return end
+		bindPlayer(snapshot[i])
+	end
+end
+
 function Manager:_startNPCTracking()
 	if self._destroyed or not self._running or self._npcConnsStarted then return end
 	self._npcConnsStarted = true
 	self._npcConnections  = ConnectionManager.new()
+
+	self:_bindNPCDedup()
+	if not self._running or self._destroyed or not self._npcConnsStarted then return end
 
 	local dirs        = self._settings.NPC_DIRECTORIES
 	local hasUserDirs = type(dirs) == "table" and #dirs > 0
@@ -2863,6 +2910,8 @@ function Manager:Set(key, value)
 			end
 			if value then
 				self:_rescanCustomPlayers()
+			elseif self._npcConnsStarted then
+				self:_bindNPCDedup()
 			end
 		end
 		return
@@ -2967,7 +3016,12 @@ function Manager:RegisterPlayerCharacter(player, model)
 
 	local slot = self._playerTable[player]
 	if not slot then
-		self._playerTable[player] = PlayerSlot.new(self, player, model)
+		slot = PlayerSlot.new(self, player, model)
+		if self._destroyed or not self._running or not self._playerConnsStarted or not self._settings.PLAYER_ENABLED or self._playerTable[player] then
+			slot:Destroy()
+		else
+			self._playerTable[player] = slot
+		end
 	else
 		slot:_onCharacterAdded(model)
 	end
