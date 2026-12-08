@@ -2842,6 +2842,22 @@ function LimbExtender:Set(key, value)
 			end
 		end
 		self._manager:Set(meta.manager, s[key])
+		if (key == "PLAYER_ENABLED" or key == "NPC_ENABLED") and not s[key] then
+			local wantPlayer = (key == "PLAYER_ENABLED")
+			local toRemove   = nil
+			for char, owner in self._trackedTargets do
+				local isPlayer = (owner ~= false)
+				if isPlayer == wantPlayer then
+					if not toRemove then toRemove = {} end
+					toRemove[#toRemove + 1] = char
+				end
+			end
+			if toRemove then
+				for i = 1, #toRemove do
+					self:_onTargetRemoved(toRemove[i])
+				end
+			end
+		end
 		endElevated(prevId)
 		return
 	elseif kind == "dynamic" then
