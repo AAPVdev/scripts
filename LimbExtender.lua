@@ -818,7 +818,19 @@ local function reenableDisabledConns(disabledConns)
 	endElevated(prevId)
 end
 
-local function cleanupEntrySignals(entry, limbAlive)
+local function flushReenableBatches(batches)
+	if not batches or #batches == 0 then return end
+	local prevId = beginElevated()
+	for i = 1, #batches do
+		local conns = batches[i].conns
+		for j = 1, #conns do
+			pcall(conns[j].Enable, conns[j])
+		end
+	end
+	endElevated(prevId)
+end
+
+local function detachEntrySignals(entry, limbAlive, pendingReenables)
 	entry._realChangedSig  = nil
 	entry._realPropSigs    = nil
 	entry._connEmptyAt     = nil
@@ -827,7 +839,13 @@ local function cleanupEntrySignals(entry, limbAlive)
 	local disabledConns = entry._disabledConns
 	entry._disabledConns = nil
 	if disabledConns and #disabledConns > 0 and limbAlive then
-		if task.delay then
+		if pendingReenables then
+			pendingReenables[#pendingReenables + 1] = {
+				conns = disabledConns,
+				dueAt = os.clock() + 0.05,
+			}
+			return true
+		elseif task.delay then
 			task.delay(0.05, reenableDisabledConns, disabledConns)
 		else
 			task.defer(function()
@@ -835,6 +853,7 @@ local function cleanupEntrySignals(entry, limbAlive)
 			end)
 		end
 	end
+	return false
 end
 
 limbData._readSpoof = hideStackFn(function(data, keyOrTag, preTag, rawIdx)
@@ -1441,7 +1460,9 @@ function LimbExtender:_saveEntryData(char, limb)
 				restoreEntryRawProps(entry, prevLimb)
 			end
 			limbBlocked[prevLimb] = nil
-			cleanupEntrySignals(entry, prevAlive)
+			if detachEntrySignals(entry, prevAlive, self._pendingReenables) then
+				self:_syncHeartbeat()
+			end
 		end
 		entry._appliedSize = nil
 		entry._scaleBound  = nil
@@ -1789,7 +1810,7 @@ function LimbExtender:_applyLimb(char, limb)
 	if not entry then return end
 
 	self:_syncLimbProperties(entry, limb, true)
-	self:_ensureDynamicLoop()
+	self:_syncHeartbeat()
 end
 
 function LimbExtender:_restoreLimb(char, activeLimb)
@@ -1815,7 +1836,7 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 		limbBlocked[entry.Limb] = nil
 	end
 
-	cleanupEntrySignals(entry, limbAlive)
+	local queuedReenable = detachEntrySignals(entry, limbAlive, self._pendingReenables)
 
 	cache[char] = nil
 	local idx   = self._cacheIndex[char]
@@ -1827,10 +1848,16 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 			local moved = list[count]
 			list[idx] = moved
 			self._cacheIndex[moved.Character] = idx
+			if self._cosmeticCursor > 0 and idx < self._cosmeticCursor and count >= self._cosmeticCursor then
+				self._cosmeticCursor = idx
+			end
 		end
 		list[count] = nil
 		if self._scaleCursor > count - 1 then
 			self._scaleCursor = 1
+		end
+		if self._cosmeticCursor > count - 1 then
+			self._cosmeticCursor = 0
 		end
 	end
 	if count > 0 then
@@ -1839,8 +1866,11 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 	end
 	if count <= 0 then
 		limbData._active = false
-		self:_stopDynamicLoop()
+		self._cosmeticCursor = 0
 		disarmHooks()
+	end
+	if queuedReenable or count <= 0 then
+		self:_syncHeartbeat()
 	end
 	sweepDeadLimbBlocked()
 	table.clear(entry)
@@ -1867,23 +1897,38 @@ function LimbExtender:_removeLimbs(_, char, limb)
 	endElevated(prevId)
 end
 
-function LimbExtender:_ensureDynamicLoop()
-	if self._dynamicScaleActive or not self._running or self._destroyed then return end
-	if not self._settings.DYNAMIC_SCALE_ENABLED or self._cacheCount <= 0 then return end
-	self._dynamicInterval    = resolveUpdateInterval(self._settings.DYNAMIC_SCALE_UPDATE_RATE)
-	self._nextDynamicUpdate  = self._dynamicInterval
-	self._dynamicScaleActive = true
-	self._conns:Connect(RunService.Heartbeat, function(dt)
-		self:_stepDynamicScale(dt)
-	end, "DynamicScale")
+function LimbExtender:_needsHeartbeat()
+	if self._destroyed then return false end
+	if #self._pendingReenables > 0 then return true end
+	if not self._running then return false end
+	if self._dirtyESP or self._dirtyCHAMS or self._dirtyCosmetic or self._cosmeticCursor > 0 then
+		return true
+	end
+	if self._settings.DYNAMIC_SCALE_ENABLED and self._cacheCount > 0 then
+		return true
+	end
+	if self._chamsActive and self._CHAMS and type(self._CHAMS.NeedsBudgetStep) == "function" and self._CHAMS.NeedsBudgetStep() then
+		return true
+	end
+	if self._manager and type(self._manager.HasPendingTickWork) == "function" and self._manager:HasPendingTickWork() then
+		return true
+	end
+	return false
 end
 
-function LimbExtender:_stopDynamicLoop()
-	if self._dynamicScaleActive then
-		self._dynamicScaleActive = false
-		self._conns:Disconnect("DynamicScale")
+function LimbExtender:_syncHeartbeat()
+	if self._destroyed then return end
+	local want = self:_needsHeartbeat()
+	if want and not self._hbActive then
+		self._hbActive = true
+		self._conns:Connect(RunService.Heartbeat, function(dt)
+			self:_onHeartbeat(dt)
+		end, "MainHeartbeat")
+	elseif not want and self._hbActive then
+		self._hbActive = false
+		self._conns:Disconnect("MainHeartbeat")
+		self._scaleCursor = 1
 	end
-	self._scaleCursor = 1
 end
 
 function LimbExtender:_stopAuxQueues()
@@ -1938,6 +1983,9 @@ function LimbExtender:_detachAllChams(clearOrigin)
 		self._chamsActive = false
 		return
 	end
+	if clearOrigin and type(chams.SetExternalTicker) == "function" then
+		chams.SetExternalTicker(false)
+	end
 	if clearOrigin and type(chams.SetOriginProvider) == "function" then
 		chams.SetOriginProvider(nil)
 	end
@@ -1966,6 +2014,9 @@ function LimbExtender:_syncChams(skipSet)
 				if type(chamsModule.SetOriginProvider) == "function" then
 					chamsModule.SetOriginProvider(self._originProviderFn)
 				end
+				if type(chamsModule.SetExternalTicker) == "function" then
+					chamsModule.SetExternalTicker(true, self._wakeHeartbeatFn)
+				end
 				local config = self:_buildChamsConfig()
 				self._cachedChamsConfig = config
 				if self._running and next(self._trackedTargets) ~= nil then
@@ -1978,6 +2029,7 @@ function LimbExtender:_syncChams(skipSet)
 					if type(chamsModule.StepBudget) == "function" then
 						chamsModule.StepBudget(self:_getLocalPosition(), true)
 					end
+					self:_syncHeartbeat()
 				end
 				return
 			else
@@ -1987,6 +2039,7 @@ function LimbExtender:_syncChams(skipSet)
 	end
 
 	self:_detachAllChams(true)
+	self:_syncHeartbeat()
 end
 
 function LimbExtender:_restoreAllCachedLimbs()
@@ -2025,73 +2078,152 @@ function LimbExtender:_teardownAllTargets()
 	table.clear(self._targetHumanoids)
 end
 
-function LimbExtender:_drainDirtyWork()
-	while self._running and not self._destroyed and (self._dirtyESP or self._dirtyCHAMS or self._dirtyCosmetic) do
-		if self._dirtyESP then
-			self._dirtyESP = false
-			self:_syncESP()
-		end
-
-		if self._dirtyCHAMS then
-			self._dirtyCHAMS = false
-			self:_syncChams()
-		end
-
-		if not self._running or self._destroyed then break end
-
-		if self._dirtyCosmetic then
-			self._dirtyCosmetic = false
-			self:_doCosmeticUpdateBatched()
-		end
-	end
-end
-
-function LimbExtender:_processDirtyWork()
-	self._workScheduled   = false
-	self._lastDirtyFlush  = os.clock()
-	if self._processingWork or not self._running or self._destroyed then return end
-	self._processingWork = true
-	local prevId = beginElevated()
-	pcall(self._drainDirtyWork, self)
-	endElevated(prevId)
-	self._processingWork = false
-end
-
 function LimbExtender:_scheduleDirtyWork()
-	if not self._running or self._destroyed or self._processingWork or self._workScheduled then return end
-	self._workScheduled = true
-	local elapsed = os.clock() - (self._lastDirtyFlush or 0)
-	if elapsed < DIRTY_COALESCE_INTERVAL and task.delay then
-		task.delay(DIRTY_COALESCE_INTERVAL - elapsed, self._processDirtyWork, self)
-	else
-		task.defer(self._processDirtyWork, self)
+	if not self._running or self._destroyed then return end
+	if self._dirtyFlushAt == 0 then
+		self._dirtyFlushAt = os.clock() + DIRTY_COALESCE_INTERVAL
+	end
+	self:_syncHeartbeat()
+end
+
+function LimbExtender:_flushDirtyFlags()
+	self._dirtyFlushAt = 0
+	if self._dirtyESP then
+		self._dirtyESP = false
+		if self._settings.ESP and not limbData.ESP then
+			task.spawn(function()
+				if not self._running or self._destroyed then return end
+				local prevId = beginElevated()
+				pcall(self._syncESP, self)
+				endElevated(prevId)
+				self:_syncHeartbeat()
+			end)
+		else
+			local prevId = beginElevated()
+			pcall(self._syncESP, self)
+			endElevated(prevId)
+		end
+	end
+	if self._dirtyCHAMS then
+		self._dirtyCHAMS = false
+		if self._settings.CHAMS and not limbData.CHAMS then
+			task.spawn(function()
+				if not self._running or self._destroyed then return end
+				local prevId = beginElevated()
+				pcall(self._syncChams, self)
+				endElevated(prevId)
+				self:_syncHeartbeat()
+			end)
+		else
+			local prevId = beginElevated()
+			pcall(self._syncChams, self)
+			endElevated(prevId)
+		end
+	end
+	if self._dirtyCosmetic then
+		self._dirtyCosmetic = false
+		if self._cacheCount > 0 then
+			self._cosmeticCursor = 1
+		else
+			self._cosmeticCursor = 0
+		end
 	end
 end
 
-function LimbExtender:_doCosmeticUpdateBatched()
+function LimbExtender:_stepCosmeticSlice()
 	local n = self._cacheCount
-	if not self._running or self._destroyed or n == 0 then return end
-	local runId          = self._runId
+	local startIdx = self._cosmeticCursor
+	if startIdx <= 0 or n == 0 or startIdx > n then
+		self._cosmeticCursor = 0
+		return
+	end
 	local list           = self._cacheList
 	local dynamicEnabled = self._settings.DYNAMIC_SCALE_ENABLED
-
-	for i = 1, n, COSMETIC_BATCH_SIZE do
-		if not self._running or self._destroyed or self._runId ~= runId or self._dirtyCosmetic then break end
-		local localPos = dynamicEnabled and self:_getLocalPosition() or nil
-		local last     = math.min(i + COSMETIC_BATCH_SIZE - 1, n)
-		for j = i, last do
-			local entry = list[j]
-			if entry then
-				local limb = entry.Limb
-				if limb and limb.Parent then
-					self:_syncLimbProperties(entry, limb, false, localPos)
-				end
+	local localPos       = dynamicEnabled and self:_getLocalPosition() or nil
+	local last           = math.min(startIdx + COSMETIC_BATCH_SIZE - 1, n)
+	local prevId         = beginElevated()
+	for j = startIdx, last do
+		local entry = list[j]
+		if entry then
+			local limb = entry.Limb
+			if limb and limb.Parent then
+				self:_syncLimbProperties(entry, limb, false, localPos)
 			end
 		end
-		if last < n then
-			task.wait()
+	end
+	endElevated(prevId)
+	if last >= self._cacheCount then
+		self._cosmeticCursor = 0
+	else
+		self._cosmeticCursor = last + 1
+	end
+end
+
+function LimbExtender:_drainPendingReenables(now)
+	local queue = self._pendingReenables
+	local n = #queue
+	if n == 0 then return end
+	local elevated = false
+	local prevId   = nil
+	local i = 1
+	while i <= n do
+		local item = queue[i]
+		if now >= item.dueAt then
+			queue[i] = queue[n]
+			queue[n] = nil
+			n = n - 1
+			if not elevated then
+				elevated = true
+				prevId   = beginElevated()
+			end
+			local conns = item.conns
+			for j = 1, #conns do
+				pcall(conns[j].Enable, conns[j])
+			end
+		else
+			i = i + 1
 		end
 	end
+	if elevated then
+		endElevated(prevId)
+	end
+end
+
+function LimbExtender:_onHeartbeat(dt)
+	local now = os.clock()
+	self:_drainPendingReenables(now)
+
+	if not self._running or self._destroyed then
+		self:_syncHeartbeat()
+		return
+	end
+
+	if self._dirtyFlushAt > 0 and now >= self._dirtyFlushAt then
+		self:_flushDirtyFlags()
+	end
+	if self._cosmeticCursor > 0 then
+		self:_stepCosmeticSlice()
+	end
+
+	if self._settings.DYNAMIC_SCALE_ENABLED and self._cacheCount > 0 then
+		self:_stepDynamicScale(dt)
+	end
+
+	if self._chamsActive and self._CHAMS and type(self._CHAMS.NeedsBudgetStep) == "function"
+		and self._CHAMS.NeedsBudgetStep() and now >= self._nextChamsBudgetAt then
+		self._nextChamsBudgetAt = now + 0.15
+		self._CHAMS.StepBudget(self:_getLocalPosition(), false)
+	end
+
+	if self._manager and type(self._manager.HasPendingTickWork) == "function"
+		and self._manager:HasPendingTickWork() and now >= self._nextManagerStepAt then
+		self._nextManagerStepAt = now + 0.25
+		local prevId = beginElevated()
+		self._manager:Step(now)
+		endElevated(prevId)
+	end
+
+	self:_syncHeartbeat()
 end
 
 function LimbExtender:_initGameScript(skipSet)
@@ -2161,7 +2293,6 @@ function LimbExtender:_stepDynamicScale(dt)
 	if not self._running or self._destroyed then return end
 	local total = self._cacheCount
 	if total == 0 then
-		self:_stopDynamicLoop()
 		return
 	end
 
@@ -2177,10 +2308,6 @@ function LimbExtender:_stepDynamicScale(dt)
 
 		localPos = self:_getLocalPosition()
 		if not localPos then return end
-
-		if self._CHAMS and self._chamsActive and type(self._CHAMS.StepBudget) == "function" then
-			self._CHAMS.StepBudget(localPos, false)
-		end
 	else
 		localPos = self:_getLocalPosition()
 		if not localPos then
@@ -2377,16 +2504,19 @@ function LimbExtender.new(userSettings)
 		_dirtyESP            = false,
 		_dirtyCHAMS          = false,
 		_suppressOnLimbLost  = false,
-		_processingWork      = false,
-		_workScheduled       = false,
-		_lastDirtyFlush      = 0,
+		_dirtyFlushAt        = 0,
+		_cosmeticCursor      = 0,
+		_nextChamsBudgetAt   = 0,
+		_nextManagerStepAt   = 0,
+		_pendingReenables    = {},
+		_hbActive            = false,
+		_wakeHeartbeatFn     = nil,
 		_gameScriptFetched   = false,
 		_fetchingGameScript  = false,
 		_runningCustomSetup  = false,
 		_customSetup         = nil,
 		_customCleanup       = nil,
 		_customDestroy       = nil,
-		_dynamicScaleActive  = false,
 		_nextDynamicUpdate   = 0,
 		_scaleCursor         = 1,
 		_espRetryConns       = {},
@@ -2407,9 +2537,15 @@ function LimbExtender.new(userSettings)
 	self._originProviderFn = function()
 		return self:_getLocalPosition()
 	end
+	self._wakeHeartbeatFn = function()
+		self:_syncHeartbeat()
+	end
 
 	local mgr = managerModule.Manager.new(self:_buildManagerConfig())
 	self._manager = mgr
+	if type(mgr.SetExternalPoller) == "function" then
+		mgr:SetExternalPoller(true, self._wakeHeartbeatFn)
+	end
 
 	if type(mgr.OnReferenceCharacterChanged) == "function" then
 		self.ReferenceCharacterChanged = mgr.ReferenceCharacterChanged
@@ -2543,17 +2679,20 @@ function LimbExtender:Start()
 		self._ESP:Start()
 	end
 
-	if self._settings.DYNAMIC_SCALE_ENABLED and not self._dynamicScaleActive then
-		self:_ensureDynamicLoop()
-	end
+	self._nextDynamicUpdate = self._dynamicInterval
 	if self._settings.CHAMS and self._CHAMS and type(self._CHAMS.SetOriginProvider) == "function" then
 		self._CHAMS.SetOriginProvider(self._originProviderFn)
+	end
+	if self._settings.CHAMS and self._CHAMS and type(self._CHAMS.SetExternalTicker) == "function" then
+		self._CHAMS.SetExternalTicker(true, self._wakeHeartbeatFn)
 	end
 
 	self:_runGameScriptIfNeeded()
 
 	if self._dirtyCosmetic or self._dirtyESP or self._dirtyCHAMS then
 		self:_scheduleDirtyWork()
+	else
+		self:_syncHeartbeat()
 	end
 	endElevated(prevId)
 end
@@ -2568,7 +2707,9 @@ function LimbExtender:Stop()
 		pcall(self._customCleanup, self)
 	end
 
-	self:_stopDynamicLoop()
+	self._dirtyFlushAt   = 0
+	self._cosmeticCursor = 0
+	self._scaleCursor    = 1
 	self:_stopAuxQueues()
 
 	self._suppressOnLimbLost = true
@@ -2580,9 +2721,15 @@ function LimbExtender:Stop()
 	end
 
 	self:_teardownAllTargets()
-	if self._CHAMS and type(self._CHAMS.SetOriginProvider) == "function" then
-		self._CHAMS.SetOriginProvider(nil)
+	if self._CHAMS then
+		if type(self._CHAMS.SetExternalTicker) == "function" then
+			self._CHAMS.SetExternalTicker(false)
+		end
+		if type(self._CHAMS.SetOriginProvider) == "function" then
+			self._CHAMS.SetOriginProvider(nil)
+		end
 	end
+	self:_syncHeartbeat()
 	endElevated(prevId)
 end
 
@@ -2607,7 +2754,8 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 		s.DYNAMIC_SCALE_RANGE_MULT = tonumber(rangeMult) or s.DYNAMIC_SCALE_RANGE_MULT
 	end
 
-	self:_stopDynamicLoop()
+	self._scaleCursor       = 1
+	self._nextDynamicUpdate = self._dynamicInterval
 
 	if enabled then
 		local mult = s.DYNAMIC_SCALE_RANGE_MULT or 1.0
@@ -2615,7 +2763,6 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 		for i = 1, self._cacheCount do
 			recalcEntryDistFields(list[i], mult)
 		end
-		self:_ensureDynamicLoop()
 	else
 		local list = self._cacheList
 		for i = 1, self._cacheCount do
@@ -2635,6 +2782,7 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 	if enabled ~= prevEnabled then
 		self:_syncAllSizeWatchdogs(enabled)
 	end
+	self:_syncHeartbeat()
 	endElevated(prevId)
 end
 
@@ -2811,6 +2959,16 @@ function LimbExtender:Destroy()
 	if self._conns then
 		self._conns:Destroy()
 	end
+	self._hbActive = false
+	if #self._pendingReenables > 0 then
+		local leftover = table.clone(self._pendingReenables)
+		table.clear(self._pendingReenables)
+		if task.delay then
+			task.delay(0.05, flushReenableBatches, leftover)
+		else
+			flushReenableBatches(leftover)
+		end
+	end
 	if self._fallbackRefBindable then
 		self._fallbackRefBindable:Destroy()
 		self._fallbackRefBindable = nil
@@ -2827,6 +2985,9 @@ function LimbExtender:Destroy()
 	end
 
 	if self._manager then
+		if type(self._manager.SetExternalPoller) == "function" then
+			self._manager:SetExternalPoller(false)
+		end
 		if type(self._manager.Destroy) == "function" then
 			self._manager:Destroy()
 		end
