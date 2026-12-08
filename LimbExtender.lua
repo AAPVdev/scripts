@@ -2243,13 +2243,21 @@ function LimbExtender:_initGameScript(skipSet)
 		self._fetchingGameScript = false
 		if loaded then
 			self._gameScriptFetched = true
-			if self._running and not self._destroyed and self._customSetup and not self._runningCustomSetup then
+			if self._destroyed then
+				if type(self._customDestroy) == "function" then
+					pcall(self._customDestroy, self)
+				end
+				return
+			end
+			if self._running and self._customSetup and not self._runningCustomSetup then
 				self._runningCustomSetup = true
 				local pId = beginElevated()
 				pcall(self._customSetup, self)
 				endElevated(pId)
 				self._runningCustomSetup = false
 			end
+		elseif self._destroyed and type(self._customDestroy) == "function" then
+			pcall(self._customDestroy, self)
 		end
 	end)
 end
@@ -2456,15 +2464,23 @@ function LimbExtender:_syncDirectoriesFromManager()
 end
 
 function LimbExtender.new(userSettings)
-	local prevId    = beginElevated()
+	local prevId  = beginElevated()
+	local myEpoch = (limbData._createEpoch or 0) + 1
+	limbData._createEpoch = myEpoch
+	terminateExisting()
+
 	local settings  = mergeSettings(userSettings)
 	local failedSet = prefetchRemoteModules(settings)
 	if prevId == nil then
 		prevId = beginElevated()
 	end
+	if limbData._createEpoch ~= myEpoch then
+		endElevated(prevId)
+		return false
+	end
 
 	local managerModule = ensureRemoteModule("MANAGER", failedSet)
-	if not managerModule or not managerModule.Manager then
+	if limbData._createEpoch ~= myEpoch or not managerModule or not managerModule.Manager then
 		endElevated(prevId)
 		return false
 	end
@@ -2547,6 +2563,10 @@ function LimbExtender.new(userSettings)
 		mgr:SetExternalPoller(true, self._wakeHeartbeatFn)
 	end
 
+	local terminateFn = function() self:Destroy() end
+	self._terminateFn  = terminateFn
+	limbData.terminate = terminateFn
+
 	if type(mgr.OnReferenceCharacterChanged) == "function" then
 		self.ReferenceCharacterChanged = mgr.ReferenceCharacterChanged
 		self._conns:Connect(mgr.ReferenceCharacterChanged, function()
@@ -2563,9 +2583,6 @@ function LimbExtender.new(userSettings)
 	self:_updateLocalCharacter()
 	self:_initGameScript(failedSet)
 
-	local terminateFn = function() self:Destroy() end
-	self._terminateFn  = terminateFn
-	limbData.terminate = terminateFn
 	endElevated(prevId)
 	return self
 end
@@ -3021,15 +3038,24 @@ function LimbExtender:Destroy()
 end
 
 -- Connections / Init
+if limbData._lpWaitConn and limbData._lpWaitConn.Connected then
+	limbData._lpWaitConn:Disconnect()
+end
+limbData._lpWaitConn = nil
+
 if not localPlayer then
 	local conn
 	conn = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
 		localPlayer = Players.LocalPlayer
 		if localPlayer and conn then
 			conn:Disconnect()
+			if limbData._lpWaitConn == conn then
+				limbData._lpWaitConn = nil
+			end
 			conn = nil
 		end
 	end)
+	limbData._lpWaitConn = conn
 end
 
 return setmetatable(LimbExtender, {
