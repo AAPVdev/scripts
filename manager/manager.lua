@@ -1339,12 +1339,15 @@ function Manager.new(userSettings)
 		_npcSet             = {},
 		_customHealthGuards = {},
 		_customHealthPoller = false,
+		_externalPoller     = false,
+		_externalWakeFn     = nil,
 
-		_pendingWatchConns    = {},
-		_pendingWatchAncestry = {},
-		_pendingWatchTimers   = {},
-		_pendingWatchDirs     = {},
-		_pendingWatchCount    = 0,
+		_pendingWatchConns     = {},
+		_pendingWatchAncestry  = {},
+		_pendingWatchTimers    = {},
+		_pendingWatchDeadlines = {},
+		_pendingWatchDirs      = {},
+		_pendingWatchCount     = 0,
 		_limbRefreshToken     = nil,
 
 		_connections    = nil,
@@ -1627,37 +1630,114 @@ function Manager:_onTargetRevived(player, model, anchor, hum)
 	self:_fireCallback("ON_TARGET_REVIVED", cb, player, model, anchor, hum)
 end
 
-function Manager:_registerCustomHealthGuard(guard)
-	self._customHealthGuards[guard] = true
-	if self._customHealthPoller or not self._running or self._destroyed then return end
+local function pollCustomHealthGuards(self, rgen)
+	if next(self._customHealthGuards) == nil
+		or not self._settings.STOP_TRACKING_ON_DEATH
+		or type(self._settings.CUSTOM_HEALTH_CHECK) ~= "function" then
+		return false
+	end
+	local n = 0
+	for g in self._customHealthGuards do
+		n = n + 1
+		scratchHealthGuards[n] = g
+	end
+	for i = 1, n do
+		local g = scratchHealthGuards[i]
+		scratchHealthGuards[i] = nil
+		if self._running and not self._destroyed and self._runGeneration == rgen
+			and self._customHealthGuards[g] and not g._destroyed then
+			g:PollCustomHealth()
+		end
+	end
+	return true
+end
+
+function Manager:_startCustomHealthPoller()
+	if self._externalPoller or self._customHealthPoller or not self._running or self._destroyed then return end
+	if next(self._customHealthGuards) == nil then return end
 	self._customHealthPoller = true
 	local rgen = self._runGeneration
 	task.spawn(function()
-		while self._running and not self._destroyed and self._runGeneration == rgen do
+		while self._running and not self._destroyed and self._runGeneration == rgen and not self._externalPoller do
 			task.wait(0.25)
-			if not self._running or self._destroyed or self._runGeneration ~= rgen then
+			if not self._running or self._destroyed or self._runGeneration ~= rgen or self._externalPoller then
 				break
 			end
-			if next(self._customHealthGuards) == nil or not self._settings.STOP_TRACKING_ON_DEATH or type(self._settings.CUSTOM_HEALTH_CHECK) ~= "function" then
+			if not pollCustomHealthGuards(self, rgen) then
 				break
-			end
-			local n = 0
-			for g in self._customHealthGuards do
-				n = n + 1
-				scratchHealthGuards[n] = g
-			end
-			for i = 1, n do
-				local g = scratchHealthGuards[i]
-				scratchHealthGuards[i] = nil
-				if self._running and not self._destroyed and self._runGeneration == rgen and self._customHealthGuards[g] and not g._destroyed then
-					g:PollCustomHealth()
-				end
 			end
 		end
 		if self._runGeneration == rgen then
 			self._customHealthPoller = false
 		end
 	end)
+end
+
+function Manager:SetExternalPoller(enabled, wakeFn)
+	self._externalPoller = enabled == true
+	self._externalWakeFn = type(wakeFn) == "function" and wakeFn or nil
+	if self._externalPoller then
+		self._customHealthPoller = false
+		local now = os.clock()
+		local running = coroutine.running()
+		for model, timer in self._pendingWatchTimers do
+			if timer ~= running then
+				pcall(task.cancel, timer)
+			end
+			self._pendingWatchTimers[model] = nil
+			if self._pendingWatchConns[model] then
+				local t = self._settings.NPC_SPAWN_WAIT_TIMEOUT or 5
+				if self._usingFallbackWorkspace and t > 2 then
+					t = 2
+				end
+				self._pendingWatchDeadlines[model] = now + t
+			end
+		end
+		if self:HasPendingTickWork() and self._externalWakeFn then
+			self._externalWakeFn()
+		end
+	elseif self._running and not self._destroyed then
+		self:_startCustomHealthPoller()
+	end
+end
+
+function Manager:HasPendingTickWork()
+	return self._running and not self._destroyed
+		and (next(self._customHealthGuards) ~= nil or self._pendingWatchCount > 0)
+end
+
+function Manager:Step(now)
+	if not self._running or self._destroyed then return end
+	now = now or os.clock()
+
+	if self._pendingWatchCount > 0 then
+		local expired = nil
+		for model, deadline in self._pendingWatchDeadlines do
+			if now >= deadline then
+				if not expired then expired = {} end
+				expired[#expired + 1] = model
+			end
+		end
+		if expired then
+			for i = 1, #expired do
+				self:_cancelPendingNPCWatch(expired[i])
+			end
+		end
+	end
+
+	pollCustomHealthGuards(self, self._runGeneration)
+end
+
+function Manager:_registerCustomHealthGuard(guard)
+	self._customHealthGuards[guard] = true
+	if not self._running or self._destroyed then return end
+	if self._externalPoller then
+		if self._externalWakeFn then
+			self._externalWakeFn()
+		end
+		return
+	end
+	self:_startCustomHealthPoller()
 end
 
 function Manager:_unregisterCustomHealthGuard(guard)
@@ -1814,10 +1894,17 @@ function Manager:_watchForHumanoid(model, dir)
 		end
 	end)
 
-	self._pendingWatchTimers[model] = task.delay(timeout, function()
-		self._pendingWatchTimers[model] = nil
-		self:_cancelPendingNPCWatch(model)
-	end)
+	if self._externalPoller then
+		self._pendingWatchDeadlines[model] = os.clock() + timeout
+		if self._externalWakeFn then
+			self._externalWakeFn()
+		end
+	else
+		self._pendingWatchTimers[model] = task.delay(timeout, function()
+			self._pendingWatchTimers[model] = nil
+			self:_cancelPendingNPCWatch(model)
+		end)
+	end
 end
 
 function Manager:_cancelPendingNPCWatch(model)
@@ -1841,6 +1928,7 @@ function Manager:_cancelPendingNPCWatch(model)
 			pcall(task.cancel, timer)
 		end
 	end
+	self._pendingWatchDeadlines[model] = nil
 	self._pendingWatchDirs[model] = nil
 end
 
@@ -1860,6 +1948,7 @@ function Manager:_clearAllPendingNPCWatches()
 	table.clear(self._pendingWatchConns)
 	table.clear(self._pendingWatchAncestry)
 	table.clear(self._pendingWatchTimers)
+	table.clear(self._pendingWatchDeadlines)
 	table.clear(self._pendingWatchDirs)
 	self._pendingWatchCount = 0
 end
