@@ -4,13 +4,15 @@ local util      = globalEnv.limbExtenderData.util
 
 -- Services
 local CoreGui   = cloneref(game:GetService("CoreGui"))
+local Players   = cloneref(game:GetService("Players"))
 local Workspace = cloneref(game:GetService("Workspace"))
 
 -- Modules
 local Chams = {}
 
 -- Constants / Config
-local MAX_ACTIVE_HIGHLIGHTS = 31
+local MAX_ACTIVE_HIGHLIGHTS = 240
+local MAX_POOL_SIZE         = 64
 local BUDGET_POLL_INTERVAL  = 0.15
 local BUDGET_MIN_STEP_DT    = 0.08
 local SCREEN_MARGIN_FRAC    = 0.15
@@ -38,7 +40,6 @@ Chams.Defaults              = {
 
 -- State
 local cachedContainer      = nil
-local cachedFromGethui     = false
 local activeHighlights     = {}
 local entryList            = {}
 local entryCount           = 0
@@ -59,26 +60,38 @@ local scratchTopDists      = {}
 local scratchTopTiers      = {}
 local scratchRelease       = {}
 local scratchRemoveTargets = {}
+local highlightPool        = {}
+local poolCount            = 0
 
 -- Helper Functions
 local function getHighlightContainer()
-	if cachedContainer then
-		if cachedFromGethui or cachedContainer.Parent ~= nil then
-			return cachedContainer
-		end
-		cachedContainer = nil
+	if cachedContainer and cachedContainer.Parent ~= nil then
+		return cachedContainer
 	end
-	if type(gethui) == "function" then
-		local ok, container = pcall(gethui)
-		if ok and container then
-			cachedContainer  = container
-			cachedFromGethui = true
-			return container
-		end
-	end
-	cachedContainer  = CoreGui
-	cachedFromGethui = false
+	cachedContainer = CoreGui
 	return CoreGui
+end
+
+local function parentHighlightSafe(highlight)
+	local container = getHighlightContainer()
+	local ok = pcall(function()
+		highlight.Parent = container
+	end)
+	if ok and highlight.Parent == container then
+		return true
+	end
+	local lp = Players.LocalPlayer
+	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		local okPg = pcall(function()
+			highlight.Parent = pg
+		end)
+		if okPg and highlight.Parent == pg then
+			cachedContainer = pg
+			return true
+		end
+	end
+	return false
 end
 
 local function rawSetHighlightProp(highlight, prop, value)
@@ -142,6 +155,12 @@ local function nextOrder()
 	return orderCounter
 end
 
+local function parkHighlightRaw(hl)
+	hl.Enabled = false
+	hl.Adornee = nil
+	hl.Parent  = nil
+end
+
 local function destroyHighlightRaw(hl)
 	hl.Enabled = false
 	hl.Adornee = nil
@@ -149,17 +168,61 @@ local function destroyHighlightRaw(hl)
 	hl:Destroy()
 end
 
-local function acquireHighlight(character, properties)
-	local container = getHighlightContainer()
-	local highlight = Instance.new("Highlight")
-	highlight.Enabled = false
-	highlight.Adornee = character
+local function drainHighlightPool()
+	for i = poolCount, 1, -1 do
+		local hl = highlightPool[i]
+		highlightPool[i] = nil
+		if hl then
+			highlightShadow[hl] = nil
+			pcall(destroyHighlightRaw, hl)
+		end
+	end
+	poolCount = 0
+end
 
-	local shadow = { Enabled = false, Adornee = character }
-	highlightShadow[highlight] = shadow
+local function acquireHighlight(character, properties)
+	local highlight = nil
+	local shadow    = nil
+
+	while poolCount > 0 do
+		local candidate = highlightPool[poolCount]
+		highlightPool[poolCount] = nil
+		poolCount = poolCount - 1
+		if candidate then
+			local ok = pcall(function()
+				candidate.Enabled = false
+				candidate.Adornee = character
+			end)
+			if ok then
+				highlight = candidate
+				shadow    = highlightShadow[highlight]
+				if not shadow then
+					shadow = {}
+					highlightShadow[highlight] = shadow
+				end
+				shadow.Enabled = false
+				shadow.Adornee = character
+				break
+			else
+				highlightShadow[candidate] = nil
+			end
+		end
+	end
+
+	if not highlight then
+		highlight = Instance.new("Highlight")
+		highlight.Enabled = false
+		highlight.Adornee = character
+		shadow = { Enabled = false, Adornee = character }
+		highlightShadow[highlight] = shadow
+	end
 
 	applyMergedProperties(highlight, properties)
-	highlight.Parent = container
+	if not parentHighlightSafe(highlight) then
+		highlightShadow[highlight] = nil
+		pcall(destroyHighlightRaw, highlight)
+		return nil
+	end
 	setHighlightPropCached(highlight, shadow, "Enabled", true)
 
 	activeHighlightCount = activeHighlightCount + 1
@@ -170,6 +233,19 @@ local function releaseHighlight(highlight)
 	if not highlight then return end
 	if activeHighlightCount > 0 then
 		activeHighlightCount = activeHighlightCount - 1
+	end
+	if poolCount < MAX_POOL_SIZE then
+		local ok = pcall(parkHighlightRaw, highlight)
+		if ok then
+			local shadow = highlightShadow[highlight]
+			if shadow then
+				shadow.Enabled = false
+				shadow.Adornee = nil
+			end
+			poolCount = poolCount + 1
+			highlightPool[poolCount] = highlight
+			return
+		end
 	end
 	highlightShadow[highlight] = nil
 	pcall(destroyHighlightRaw, highlight)
@@ -382,18 +458,27 @@ local function recomputeVisibility(character)
 	end
 end
 
-local function watchCharacter(character)
+local function watchCharacter(character, skipWatch)
 	local conns = {}
-	if character.Destroying then
-		conns[#conns + 1] = character.Destroying:Connect(function()
-			Chams.RemoveAllHighlights(character)
+	if not skipWatch then
+		if character.Destroying then
+			conns[#conns + 1] = character.Destroying:Connect(function()
+				Chams.RemoveAllHighlights(character)
+			end)
+		end
+		conns[#conns + 1] = character.AncestryChanged:Connect(function()
+			if not character.Parent or not character:IsDescendantOf(Workspace) then
+				Chams.RemoveAllHighlights(character)
+			end
+		end)
+	else
+		conns[#conns + 1] = character.AncestryChanged:Connect(function()
+			local data = activeHighlights[character]
+			if data then
+				syncCharacterHighlightInstance(character, data)
+			end
 		end)
 	end
-	conns[#conns + 1] = character.AncestryChanged:Connect(function()
-		if not character.Parent or not character:IsDescendantOf(Workspace) then
-			Chams.RemoveAllHighlights(character)
-		end
-	end)
 	return conns
 end
 
@@ -617,7 +702,10 @@ function Chams.AddHighlight(character, sourceKey, properties, priority, skipWatc
 	if type(sourceKey) ~= "string" then
 		return nil
 	end
-	if not character.Parent or not character:IsDescendantOf(Workspace) then
+	if not character.Parent then
+		return nil
+	end
+	if not skipWatch and not character:IsDescendantOf(Workspace) then
 		return nil
 	end
 
@@ -631,7 +719,8 @@ function Chams.AddHighlight(character, sourceKey, properties, priority, skipWatc
 			sourceCount   = 0,
 			singleSource  = nil,
 			singleKey     = nil,
-			connections   = not skipWatch and watchCharacter(character) or nil,
+			connections   = watchCharacter(character, skipWatch),
+			watchFull     = not skipWatch,
 			bestSource    = nil,
 			bestKey       = nil,
 			appliedSource = nil,
@@ -648,8 +737,10 @@ function Chams.AddHighlight(character, sourceKey, properties, priority, skipWatc
 		if validHint and not (data.cachedRoot and data.cachedRoot.Parent ~= nil) then
 			data.cachedRoot = validHint
 		end
-		if not skipWatch and not data.connections then
-			data.connections = watchCharacter(character)
+		if not skipWatch and not data.watchFull then
+			util.DisconnectList(data.connections)
+			data.connections = watchCharacter(character, false)
+			data.watchFull   = true
 		end
 	end
 
@@ -825,6 +916,7 @@ function Chams.Destroy()
 	externalTicker = false
 	externalWakeFn = nil
 	Chams.ClearAllHighlights()
+	drainHighlightPool()
 end
 
 return Chams
