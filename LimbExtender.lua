@@ -329,6 +329,7 @@ local SCHEMA = {
 	DYNAMIC_SCALE_UPDATE_RATE  = { default = 8,            kind = "dynamic" },
 
 	TEAM_MODE                  = { default = "none",       kind = "manager",  manager = "TEAM_MODE" },
+	CUSTOM_TEAM_RESOLVER       = { default = nil,          kind = "manager",  manager = "CUSTOM_TEAM_RESOLVER" },
 	TEAM_WHITELIST             = { default = nil,          kind = "manager",  manager = "TEAM_WHITELIST" },
 	TEAM_BLACKLIST             = { default = nil,          kind = "manager",  manager = "TEAM_BLACKLIST" },
 	PLAYER_WHITELIST           = { default = nil,          kind = "manager",  manager = "PLAYER_WHITELIST" },
@@ -2960,6 +2961,10 @@ end
 
 function LimbExtender:ReevaluateNPC(model)
 	self:_callManager("ReevaluateNPC", model)
+end
+
+function LimbExtender:ReevaluatePlayerFilters()
+	self:_callManager("ReevaluatePlayerFilters")
 end
 
 function LimbExtender:NewConnectionManager()
