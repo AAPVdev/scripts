@@ -594,7 +594,7 @@ local okBoot, bootErr = pcall(function()
 		{ name = "3D Box",     field = "Box3D"    },
 		{ name = "Tracer",     field = "Tracer"   },
 		{ name = "Skeleton",   field = "Skeleton" },
-		{ name = "Health Bar", field = "Health"   },
+		{ name = "Health", field = "Health"   },
 		{ name = "Label",      field = "Label"    },
 	}
 
@@ -661,6 +661,49 @@ local okBoot, bootErr = pcall(function()
 		local bootingUI          = true
 		local pendingModifyLimbs = nil
 		local reconcileLodFn     = nil
+		local loadDepth          = 0
+
+		local function flushBootAndConfig()
+			if uiLE.activeUI ~= thisUI or ctrl._destroyed then return end
+			if loadDepth > 0 then return end
+			bootingUI = false
+			if reconcileLodFn then
+				reconcileLodFn()
+			end
+			if pendingModifyLimbs ~= nil then
+				local want = pendingModifyLimbs
+				pendingModifyLimbs = nil
+				ctrl:Toggle(want)
+			end
+		end
+
+		local origLoad = Window.Load
+		if type(origLoad) == "function" then
+			Window.Load = function(win, ...)
+				if win == Window then
+					loadDepth = loadDepth + 1
+					bootingUI = true
+					local ok, res = pcall(origLoad, win, ...)
+					loadDepth = loadDepth - 1
+					task.defer(flushBootAndConfig)
+					if not ok then
+						error(res)
+					end
+					return res
+				end
+				return origLoad(win, ...)
+			end
+		end
+
+		local origShow = Window.Show
+		if type(origShow) == "function" then
+			Window.Show = function(win, ...)
+				if win == Window and bootingUI then
+					task.defer(flushBootAndConfig)
+				end
+				return origShow(win, ...)
+			end
+		end
 
 		local function setElementLocked(handle, locked, reason)
 			if not handle then return end
@@ -1192,7 +1235,7 @@ local okBoot, bootErr = pcall(function()
 				{ name = "Skeleton", flag = "ESP_SKELETON", default = true },
 			})
 			createToggleRow(Tabs.ESP, {
-				{ name = "Health Bar", flag = "ESP_HEALTH", default = true },
+				{ name = "Health", flag = "ESP_HEALTH", default = true },
 				{ name = "Label",      flag = "ESP_LABEL",  default = true },
 			})
 			createToggleRow(Tabs.ESP, {
@@ -1331,20 +1374,13 @@ local okBoot, bootErr = pcall(function()
 			end,
 		})
 
-		task.defer(function()
-			task.defer(function()
-				if uiLE.activeUI ~= thisUI or ctrl._destroyed then return end
-				bootingUI = false
-				if reconcileLodFn then
-					reconcileLodFn()
-				end
-				if pendingModifyLimbs ~= nil then
-					local want = pendingModifyLimbs
-					pendingModifyLimbs = nil
-					ctrl:Toggle(want)
+		if task.delay then
+			task.delay(5, function()
+				if bootingUI and loadDepth == 0 then
+					flushBootAndConfig()
 				end
 			end)
-		end)
+		end
 	end
 
 	initializeLimbScanning()
