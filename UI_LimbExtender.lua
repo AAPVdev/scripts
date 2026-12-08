@@ -654,6 +654,11 @@ local okBoot, bootErr = pcall(function()
 		uiLE.uiLibrary.Window = Window
 		uiLE.activeUI         = { Window = Window }
 
+		local thisUI             = uiLE.activeUI
+		local bootingUI          = true
+		local pendingModifyLimbs = nil
+		local reconcileLodFn     = nil
+
 		local function setElementLocked(handle, locked, reason)
 			if not handle then return end
 			if locked and type(handle.Lock) == "function" then
@@ -786,7 +791,14 @@ local okBoot, bootErr = pcall(function()
 			"Modify Limbs",
 			"ModifyLimbs",
 			isControllerRunning(),
-			function(v) ctrl:Toggle(v == true) end
+			function(v)
+				local want = (v == true)
+				if bootingUI then
+					pendingModifyLimbs = want
+					return
+				end
+				ctrl:Toggle(want)
+			end
 		)
 
 		Tabs.Hitbox:CreateKeybind({
@@ -795,7 +807,11 @@ local okBoot, bootErr = pcall(function()
 			value    = Enum.KeyCode.L,
 			hold     = false,
 			callback = function()
-				local nextState = not isControllerRunning()
+				local current   = (bootingUI and pendingModifyLimbs ~= nil) and pendingModifyLimbs or isControllerRunning()
+				local nextState = not current
+				if bootingUI then
+					pendingModifyLimbs = nextState
+				end
 				if modifyLimbsToggle then
 					if type(modifyLimbsToggle.Set) == "function" then
 						modifyLimbsToggle:Set(nextState)
@@ -803,7 +819,7 @@ local okBoot, bootErr = pcall(function()
 						modifyLimbsToggle:SetValue(nextState)
 					end
 				end
-				if isControllerRunning() ~= nextState then
+				if not bootingUI and isControllerRunning() ~= nextState then
 					ctrl:Toggle(nextState)
 				end
 			end,
@@ -1230,8 +1246,10 @@ local okBoot, bootErr = pcall(function()
 			end
 
 			local function clampLodDistances(changedFlag, v)
-				ctrl:Set(changedFlag, v)
-				if syncingDistances then return end
+				if changedFlag ~= nil then
+					ctrl:Set(changedFlag, v)
+				end
+				if bootingUI or syncingDistances then return end
 				syncingDistances = true
 				local near = tonumber(ctrl:Get("ESP_NEAR_DISTANCE")) or 100
 				local med  = tonumber(ctrl:Get("ESP_MEDIUM_DISTANCE")) or 250
@@ -1248,11 +1266,18 @@ local okBoot, bootErr = pcall(function()
 					if med > mx then med = math.clamp(mx, 100, 1000); applySlider("ESP_MEDIUM_DISTANCE", medDistSlider, med) end
 					if near > med then near = math.clamp(med, 50, 500); applySlider("ESP_NEAR_DISTANCE", nearDistSlider, near) end
 					if off > mx then off = math.clamp(mx, 50, 2000); applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, off) end
-				elseif changedFlag == "ESP_OFFSCREEN_MAX_DISTANCE" and off > mx then
-					applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, math.clamp(mx, 50, 2000))
+				elseif changedFlag == "ESP_OFFSCREEN_MAX_DISTANCE" then
+					if off > mx then
+						applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, math.clamp(mx, 50, 2000))
+					end
+				else
+					if near > med then med = math.clamp(near, 100, 1000); applySlider("ESP_MEDIUM_DISTANCE", medDistSlider, med) end
+					if med > mx then mx = math.clamp(med, 100, 2000); applySlider("ESP_MAX_DISTANCE", maxDistSlider, mx) end
+					if off > mx then off = math.clamp(mx, 50, 2000); applySlider("ESP_OFFSCREEN_MAX_DISTANCE", offscreenDistSlider, off) end
 				end
 				syncingDistances = false
 			end
+			reconcileLodFn = clampLodDistances
 
 			nearDistSlider = createSlider(Tabs.ESP, "Near", "ESP_NEAR_DISTANCE", { 50, 500 }, 10, "st", 100, "Max studs for the Near LOD feature set", function(v)
 				clampLodDistances("ESP_NEAR_DISTANCE", v)
@@ -1302,6 +1327,21 @@ local okBoot, bootErr = pcall(function()
 				task.defer(unloadAll)
 			end,
 		})
+
+		task.defer(function()
+			task.defer(function()
+				if uiLE.activeUI ~= thisUI or ctrl._destroyed then return end
+				bootingUI = false
+				if reconcileLodFn then
+					reconcileLodFn()
+				end
+				if pendingModifyLimbs ~= nil then
+					local want = pendingModifyLimbs
+					pendingModifyLimbs = nil
+					ctrl:Toggle(want)
+				end
+			end)
+		end)
 	end
 
 	initializeLimbScanning()
