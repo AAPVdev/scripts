@@ -53,10 +53,9 @@ if setIdentityFn and prevIdentity ~= nil then pcall(setIdentityFn, prevIdentity)
 if not (okW and okR and worldService and replicatorService) then return end
 
 -- State
-local worldConns   = extender:NewConnectionManager()
-local serviceConns = extender:NewConnectionManager()
-local bootConns    = extender:NewConnectionManager()
-local localPlayer  = Players.LocalPlayer
+local worldConns  = extender:NewConnectionManager()
+local bootConns   = extender:NewConnectionManager()
+local localPlayer = Players.LocalPlayer
 
 local actorByModel     = setmetatable({}, { __mode = "ks" })
 local actorMaxHealth   = setmetatable({}, { __mode = "ks" })
@@ -102,6 +101,12 @@ local function disconnectAllRootDeaths()
 	end
 end
 
+local function isLiveActor(actor)
+	if not actor or actor.UID == nil then return false end
+	local actors = replicatorService.Actors
+	return type(actors) == "table" and actors[actor.UID] == actor
+end
+
 local function isActorDead(actor)
 	if actor.Alive == false then return true end
 	if actor.Zombie then
@@ -133,12 +138,9 @@ local function unregisterModel(model, player)
 		registeredOwners[model] = nil
 	end
 	local actor = actorByModel[model]
-	if actor then
-		local actors = replicatorService.Actors
-		if not (type(actors) == "table" and actor.UID ~= nil and actors[actor.UID] == actor) then
-			actorByModel[model]   = nil
-			actorMaxHealth[actor] = nil
-		end
+	if actor and not isLiveActor(actor) then
+		actorByModel[model]   = nil
+		actorMaxHealth[actor] = nil
 	end
 	if player and playerModels[player] == model then
 		playerModels[player] = nil
@@ -170,13 +172,9 @@ local function registerActor(actor)
 		owner = localPlayer
 	end
 	if not isValidPlayer(owner) then
-		if actor.Owner == nil and not actor.IsLocalPlayer and isExtenderRunning() then
-			if type(extender.ReevaluateNPC) == "function" then
-				extender:ReevaluateNPC(model)
-			end
-			if not isActorDead(actor) and type(extender.SetTargetDead) == "function" then
-				extender:SetTargetDead(model, false)
-			end
+		if actor.Owner == nil and not actor.IsLocalPlayer and isExtenderRunning()
+			and type(extender.ReevaluateNPC) == "function" then
+			extender:ReevaluateNPC(model)
 		end
 		return
 	end
@@ -219,12 +217,8 @@ local function syncExistingActors()
 
 	local staleCount = 0
 	for model, owner in registeredOwners do
-		local actor = actorByModel[model]
 		local alive = model.Parent ~= nil
-			and actor ~= nil
-			and type(actors) == "table"
-			and actor.UID ~= nil
-			and actors[actor.UID] == actor
+			and isLiveActor(actorByModel[model])
 			and isValidPlayer(owner)
 		if not alive then
 			staleCount = staleCount + 1
@@ -325,12 +319,14 @@ end
 
 local function brm5HealthCheck(model)
 	if not model or model.Parent == nil then return false end
-	local actor = actorByModel[model]
+	local actor = resolveActorForModel(model)
 	if actor then
+		if actorByModel[model] ~= actor then
+			actorByModel[model] = actor
+		end
 		return not isActorDead(actor)
 	end
-	local hum = model:FindFirstChildOfClass("Humanoid")
-	return not hum or hum.Health > 0
+	return true
 end
 
 local function brm5ESPHealthResolver(model)
@@ -376,9 +372,8 @@ end
 
 local function finalizeModelRemoved(child)
 	if extender._destroyed then return end
-	local actor  = actorByModel[child]
-	local actors = replicatorService.Actors
-	if actor and actor.UID ~= nil and type(actors) == "table" and actors[actor.UID] == actor then
+	local actor = actorByModel[child]
+	if isLiveActor(actor) then
 		return
 	end
 	local player = registeredOwners[child] or (actor and actor.Owner)
@@ -388,9 +383,7 @@ end
 
 local function handleModelRemoved(child)
 	if extender._destroyed or not child or not child:IsA("Model") then return end
-	local actor  = actorByModel[child]
-	local actors = replicatorService.Actors
-	if actor and actor.UID ~= nil and type(actors) == "table" and actors[actor.UID] == actor then
+	if isLiveActor(actorByModel[child]) then
 		task.defer(finalizeModelRemoved, child)
 		return
 	end
@@ -440,7 +433,6 @@ end
 -- Core Logic
 local function cleanup()
 	disconnectAllRootDeaths()
-	serviceConns:DisconnectAll()
 	worldConns:DisconnectAll()
 	bootConns:DisconnectAll()
 	if boundWorldDir and not extender._destroyed and type(extender.RemoveDirectory) == "function" then
@@ -496,16 +488,16 @@ local function setup()
 		extender:Set("ESP_HEALTH_RESOLVER", brm5ESPHealthResolver)
 	end
 
+	bindActiveWorld(worldService.ActiveWorld)
+
 	if clientService and type(clientService.SquadChanged) == "table"
 		and type(clientService.SquadChanged.Connect) == "function" then
-		serviceConns:Connect(clientService.SquadChanged, function()
+		worldConns:Connect(clientService.SquadChanged, function()
 			if not extender._destroyed and type(extender.ReevaluatePlayerFilters) == "function" then
 				extender:ReevaluatePlayerFilters()
 			end
 		end, "SquadChanged")
 	end
-
-	bindActiveWorld(worldService.ActiveWorld)
 end
 
 -- Connections / Init
