@@ -200,6 +200,7 @@ local DEFAULTS = {
 	CUSTOM_CHARACTER_SYSTEM   = false,
 
 	TEAM_MODE            = "none",
+	CUSTOM_TEAM_RESOLVER = nil,
 	TEAM_WHITELIST       = nil,
 	TEAM_BLACKLIST       = nil,
 	PLAYER_WHITELIST     = nil,
@@ -333,8 +334,11 @@ local function matchCompiledPlayer(compiled, player)
 end
 
 local function matchCompiledTeam(compiled, team)
-	if not team then return false end
-	return compiled.byInst[team] == true or compiled.byName[team.Name] == true
+	if team == nil then return false end
+	if typeof(team) == "Instance" then
+		return compiled.byInst[team] == true or compiled.byName[team.Name] == true
+	end
+	return compiled.byInst[team] == true or compiled.byName[tostring(team)] == true
 end
 
 local function getPlayerFromCharacter(settings, model)
@@ -1293,15 +1297,24 @@ function Manager:_evaluatePlayerFilter(player)
 		return true
 	end
 
-	local lp        = localPlayer
-	local localTeam = lp and lp.Team or nil
-	local otherTeam = player.Team
+	local lp       = localPlayer
+	local resolver = s.CUSTOM_TEAM_RESOLVER
+	local localTeam, otherTeam
+	if type(resolver) == "function" then
+		local okL, lt = pcall(resolver, lp)
+		local okO, ot = pcall(resolver, player)
+		localTeam = okL and lt or nil
+		otherTeam = okO and ot or nil
+	else
+		localTeam = lp and lp.Team or nil
+		otherTeam = player.Team
+	end
 
 	if mode == "same" then
 		if localTeam == nil or otherTeam == nil then return false end
 		return localTeam == otherTeam
 	elseif mode == "different" then
-		if localTeam then
+		if localTeam ~= nil then
 			return otherTeam ~= localTeam
 		end
 		return true
@@ -2939,14 +2952,10 @@ function Manager:Set(key, value)
 		end
 	end
 
-	if key == "TEAM_MODE" or key == "TEAM_WHITELIST" or key == "TEAM_BLACKLIST"
+	if key == "TEAM_MODE" or key == "CUSTOM_TEAM_RESOLVER"
+		or key == "TEAM_WHITELIST" or key == "TEAM_BLACKLIST"
 		or key == "PLAYER_WHITELIST" or key == "PLAYER_BLACKLIST" then
-		if self._running then
-			for _, pd in self._playerTable do
-				if not self._running or self._destroyed then break end
-				pd:EvaluateFilter()
-			end
-		end
+		self:ReevaluatePlayerFilters()
 		return
 	end
 
@@ -3035,6 +3044,14 @@ function Manager:UnregisterPlayerCharacter(player, model)
 	local pd = self._playerTable[player]
 	if pd then
 		pd:_onCharacterRemoving(model)
+	end
+end
+
+function Manager:ReevaluatePlayerFilters()
+	if not self._running or self._destroyed then return end
+	for _, pd in self._playerTable do
+		if not self._running or self._destroyed then break end
+		pd:EvaluateFilter()
 	end
 end
 
