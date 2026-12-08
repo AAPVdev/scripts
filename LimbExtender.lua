@@ -1751,8 +1751,16 @@ function LimbExtender:_markTargetActive(player, char, anchor, hum)
 	end
 end
 
+function LimbExtender:_canTrackCategory(player)
+	if not self._running or self._destroyed then return false end
+	if player ~= nil then
+		return self._settings.PLAYER_ENABLED == true
+	end
+	return self._settings.NPC_ENABLED == true
+end
+
 function LimbExtender:_onTargetAdded(player, char, anchor, hum)
-	if not char or self:_isLocalChar(char) then return end
+	if not char or not self:_canTrackCategory(player) or self:_isLocalChar(char) then return end
 	local prevId = beginElevated()
 	self:_markTargetActive(player, char, anchor, hum)
 	endElevated(prevId)
@@ -1770,7 +1778,7 @@ function LimbExtender:_onTargetRemoved(char)
 end
 
 function LimbExtender:_onTargetRevived(player, char, anchor, hum)
-	if not char or self:_isLocalChar(char) then return end
+	if not char or not self:_canTrackCategory(player) or self:_isLocalChar(char) then return end
 	local prevId = beginElevated()
 	self:_markTargetActive(player, char, anchor, hum)
 	endElevated(prevId)
@@ -1839,7 +1847,7 @@ function LimbExtender:_restoreLimb(char, activeLimb)
 end
 
 function LimbExtender:_applyLimbs(player, char, limb)
-	if not char or not limb or self:_isLocalChar(char) then return end
+	if not char or not limb or not self:_canTrackCategory(player) or self:_isLocalChar(char) then return end
 	local prevId = beginElevated()
 	self:_markTargetActive(player, char)
 	self:_applyLimb(char, limb)
@@ -2516,6 +2524,19 @@ function LimbExtender:Start()
 	self._dirtyCosmetic = false
 
 	self:_updateLocalCharacter()
+
+	if self._dirtyESP then
+		self._dirtyESP = false
+		self:_syncESP()
+	end
+	if self._dirtyCHAMS then
+		self._dirtyCHAMS = false
+		self:_syncChams()
+	end
+	if not self._running or self._destroyed then
+		endElevated(prevId)
+		return
+	end
 
 	self._manager:Start()
 	if self._ESP and self._settings.ESP then
