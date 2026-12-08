@@ -562,7 +562,7 @@ local okBoot, bootErr = pcall(function()
 			"im ovulating",
 			"im a stupid skid",
 			"ching chang chong",
-			"jenson's huang 😉",
+			"jenson's huang",
 			"ts so overrated",
 			"yall this script is 3 years old",
 	}
