@@ -1214,6 +1214,9 @@ function PlayerSlot:_onCharacterAdded(char)
 
 	self._character = char
 	self._parent._playerCharSet[char] = true
+	if type(self._parent._settings.CUSTOM_TEAM_RESOLVER) == "function" then
+		self._eligible = self._parent:_evaluatePlayerFilter(self.player)
+	end
 	if self._eligible then
 		local entry = TargetEntry.new(self._parent, char, self.player)
 		if self._destroyed or self._character ~= char or not self._eligible then
