@@ -301,13 +301,24 @@ end
 
 local function brm5TeamResolver(player)
 	if not player or not clientService then return nil end
+	local uid = player.UserId
+	if (player == localPlayer or (localPlayer and uid == localPlayer.UserId))
+		and clientService.LocalClient and clientService.LocalClient.Squad ~= nil then
+		return clientService.LocalClient.Squad
+	end
 	local clients = clientService.Clients
-	local client  = type(clients) == "table" and clients[player] or nil
+	if type(clients) ~= "table" then return nil end
+	local client = clients[player]
+	if not client then
+		for p, c in clients do
+			if p == player or (typeof(p) == "Instance" and p.UserId == uid) then
+				client = c
+				break
+			end
+		end
+	end
 	if client and client.Squad ~= nil then
 		return client.Squad
-	end
-	if player == localPlayer and clientService.LocalClient then
-		return clientService.LocalClient.Squad
 	end
 	return nil
 end
