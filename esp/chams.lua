@@ -10,7 +10,7 @@ local Workspace = cloneref(game:GetService("Workspace"))
 local Chams = {}
 
 -- Constants / Config
-local MAX_ACTIVE_HIGHLIGHTS = 62
+local MAX_ACTIVE_HIGHLIGHTS = 31
 local BUDGET_POLL_INTERVAL  = 0.15
 local BUDGET_MIN_STEP_DT    = 0.08
 local SCREEN_MARGIN_FRAC    = 0.15
@@ -49,6 +49,8 @@ local orderCounter         = 0
 local totalWantedCount     = 0
 local activeHighlightCount = 0
 local budgetTickerToken    = nil
+local externalTicker       = false
+local externalWakeFn       = nil
 local lastBudgetStepClock  = -1
 local originProvider       = nil
 
@@ -295,6 +297,12 @@ local function stopBudgetTicker()
 end
 
 local function ensureBudgetTicker()
+	if externalTicker then
+		if externalWakeFn then
+			externalWakeFn()
+		end
+		return
+	end
 	if budgetTickerToken then return end
 	local token = {}
 	budgetTickerToken = token
@@ -795,8 +803,27 @@ function Chams.ClearAllHighlights()
 	activeHighlightCount = 0
 end
 
+function Chams.SetExternalTicker(enabled, wakeFn)
+	externalTicker = enabled == true
+	externalWakeFn = type(wakeFn) == "function" and wakeFn or nil
+	if externalTicker then
+		stopBudgetTicker()
+		if totalWantedCount > MAX_ACTIVE_HIGHLIGHTS and externalWakeFn then
+			externalWakeFn()
+		end
+	elseif totalWantedCount > MAX_ACTIVE_HIGHLIGHTS then
+		ensureBudgetTicker()
+	end
+end
+
+function Chams.NeedsBudgetStep()
+	return totalWantedCount > MAX_ACTIVE_HIGHLIGHTS
+end
+
 function Chams.Destroy()
 	originProvider = nil
+	externalTicker = false
+	externalWakeFn = nil
 	Chams.ClearAllHighlights()
 end
 
