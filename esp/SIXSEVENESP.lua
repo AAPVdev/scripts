@@ -129,6 +129,8 @@ local DEFAULT_OPTIONS = {
 
 	CanDraw                    = nil,
 	HealthResolver             = nil,
+	SkeletonResolver           = nil,
+	BBoxResolver               = nil,
 	TracerOrigin               = nil,
 	MaxInitPerFrame            = 10,
 	MaxOcclusionChecksPerFrame = 15,
@@ -691,7 +693,13 @@ local function buildBoneGraphFromMap(model, map, childrenMapBuilt)
 	return parts, links
 end
 
-local function resolveBoneGraphForModel(model, hum, maps)
+local function resolveBoneGraphForModel(model, hum, maps, resolver)
+	if type(resolver) == "function" then
+		local ok, customParts, customLinks = pcall(resolver, model, hum)
+		if ok and type(customParts) == "table" and type(customLinks) == "table" and #customParts > 0 then
+			return customParts, customLinks
+		end
+	end
 	if not maps then return {}, {} end
 	table.clear(scratchChildPartMap)
 	local children = model:GetChildren()
@@ -821,6 +829,41 @@ function SIXSEVENESP:_resetHealthCache()
 	end
 end
 
+function SIXSEVENESP:_resetSkeletonCache()
+	local metas = self._metas
+	for i = 1, self._count do
+		local meta = metas[i]
+		if meta then
+			meta.boneParts      = {}
+			meta.boneLinks      = {}
+			meta.boneRetries    = 0
+			meta.boneRetryFrame = -100
+			meta.boneWorldFrame = -100
+		end
+	end
+end
+
+function SIXSEVENESP:_resetBBoxCache()
+	local resolver = self.Config.BBoxResolver
+	local metas    = self._metas
+	local models   = self._models
+	for i = 1, self._count do
+		local meta  = metas[i]
+		local model = models[i]
+		if meta and model then
+			local customSz = nil
+			if type(resolver) == "function" then
+				local okB, sz = pcall(resolver, model, meta.root)
+				if okB and typeof(sz) == "Vector3" then
+					customSz = sz
+				end
+			end
+			meta.staticBBoxSize = customSz or (meta.hum and DEFAULT_RIG_BBOX_SIZE or computeUnextendedBBoxSize(model, meta.root))
+			meta.bboxDirty      = true
+		end
+	end
+end
+
 function SIXSEVENESP:_hideAllDraws()
 	local metas = self._metas
 	for i = 1, self._count do
@@ -837,10 +880,18 @@ function SIXSEVENESP:SetOptions(options)
 	if options.TextResolver ~= nil and options.TextResolver ~= self.Config.TextResolver then
 		self._labelEpoch = self._labelEpoch + 1
 	end
-	local resetHealth = options.HealthResolver ~= nil and options.HealthResolver ~= self.Config.HealthResolver
+	local resetHealth   = options.HealthResolver ~= nil and options.HealthResolver ~= self.Config.HealthResolver
+	local resetSkeleton = options.SkeletonResolver ~= self.Config.SkeletonResolver
+	local resetBBox     = options.BBoxResolver ~= self.Config.BBoxResolver
 	mergeDeep(self.Config, options)
 	if resetHealth then
 		self:_resetHealthCache()
+	end
+	if resetSkeleton then
+		self:_resetSkeletonCache()
+	end
+	if resetBBox then
+		self:_resetBBoxCache()
 	end
 	self.Enabled         = self.Config.Enabled ~= false
 	self._forceNextFrame = true
@@ -856,10 +907,18 @@ function SIXSEVENESP:Set(key, value)
 	elseif key == "HealthResolver" and value ~= self.Config.HealthResolver then
 		self:_resetHealthCache()
 	end
+	local skeletonChanged = key == "SkeletonResolver" and value ~= self.Config.SkeletonResolver
+	local bboxChanged     = key == "BBoxResolver" and value ~= self.Config.BBoxResolver
 	if type(value) == "table" and type(self.Config[key]) == "table" then
 		mergeDeep(self.Config[key], value)
 	else
 		self.Config[key] = value
+	end
+	if skeletonChanged then
+		self:_resetSkeletonCache()
+	end
+	if bboxChanged then
+		self:_resetBBoxCache()
 	end
 	self._forceNextFrame = true
 	if key == "Enabled" then
@@ -1001,9 +1060,16 @@ function SIXSEVENESP:GetMeta(model)
 	end
 
 	local hum               = (hintHum and hintHum.Parent ~= nil) and hintHum or model:FindFirstChildOfClass("Humanoid")
-	local boneParts, links  = resolveBoneGraphForModel(model, hum, self.Config.SkeletonMaps)
+	local boneParts, links  = resolveBoneGraphForModel(model, hum, self.Config.SkeletonMaps, self.Config.SkeletonResolver)
 	local freq              = math.max(1, self.Config.LOD.OcclusionFrequency or 4)
-	local staticBBoxSize    = hum and DEFAULT_RIG_BBOX_SIZE or computeUnextendedBBoxSize(model, root)
+	local customBBox        = nil
+	if type(self.Config.BBoxResolver) == "function" then
+		local okB, sz = pcall(self.Config.BBoxResolver, model, root)
+		if okB and typeof(sz) == "Vector3" then
+			customBBox = sz
+		end
+	end
+	local staticBBoxSize    = customBBox or (hum and DEFAULT_RIG_BBOX_SIZE or computeUnextendedBBoxSize(model, root))
 
 	local numBones          = #boneParts
 	staggerCounter = (staggerCounter + 1) % 12
@@ -1511,7 +1577,7 @@ function SIXSEVENESP:_drawSkeletonFast(draw, model, meta, color, frame)
 		if meta.boneRetries < meta.maxBoneRetries and (frame - meta.boneRetryFrame) >= 45 then
 			meta.boneRetryFrame = frame
 			meta.boneRetries    = meta.boneRetries + 1
-			parts, links        = resolveBoneGraphForModel(model, meta.hum, self.Config.SkeletonMaps)
+			parts, links        = resolveBoneGraphForModel(model, meta.hum, self.Config.SkeletonMaps, self.Config.SkeletonResolver)
 			meta.boneParts      = parts
 			meta.boneLinks      = links
 			meta.boneWorldFrame = -100
@@ -1550,7 +1616,7 @@ function SIXSEVENESP:_drawSkeletonFast(draw, model, meta, color, frame)
 		if missingAny and meta.boneRetries < meta.maxBoneRetries and (frame - meta.boneRetryFrame) >= 30 then
 			meta.boneRetryFrame = frame
 			meta.boneRetries    = meta.boneRetries + 1
-			parts, links        = resolveBoneGraphForModel(model, meta.hum, self.Config.SkeletonMaps)
+			parts, links        = resolveBoneGraphForModel(model, meta.hum, self.Config.SkeletonMaps, self.Config.SkeletonResolver)
 			meta.boneParts      = parts
 			meta.boneLinks      = links
 			numPart             = #parts
