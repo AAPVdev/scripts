@@ -131,6 +131,8 @@ local DEFAULT_OPTIONS = {
 	HealthResolver             = nil,
 	SkeletonResolver           = nil,
 	BBoxResolver               = nil,
+	RootResolver               = nil,
+	LimbBoundsResolver         = nil,
 	TracerOrigin               = nil,
 	MaxInitPerFrame            = 10,
 	MaxOcclusionChecksPerFrame = 15,
@@ -864,6 +866,42 @@ function SIXSEVENESP:_resetBBoxCache()
 	end
 end
 
+function SIXSEVENESP:_resetBoundsCache()
+	local metas = self._metas
+	for i = 1, self._count do
+		local meta = metas[i]
+		if meta then
+			meta.rootWorldFrame = -100
+			meta.hasResizedLimb = false
+		end
+	end
+	self._forceNextFrame = true
+end
+
+function SIXSEVENESP:_resetRootCache()
+	local resolver = self.Config.RootResolver
+	local hasRes   = type(resolver) == "function"
+	local metas    = self._metas
+	local models   = self._models
+	for i = 1, self._count do
+		local meta  = metas[i]
+		local model = models[i]
+		if meta and model then
+			local customRoot = nil
+			if hasRes then
+				local okR, r = pcall(resolver, model)
+				if okR and typeof(r) == "Instance" and r:IsA("BasePart") and r.Parent ~= nil then
+					customRoot = r
+				end
+			end
+			meta.root           = customRoot or resolveCharacterRoot(model, true)
+			meta.rootCF         = nil
+			meta.rootWorldFrame = -100
+		end
+	end
+	self._forceNextFrame = true
+end
+
 function SIXSEVENESP:_hideAllDraws()
 	local metas = self._metas
 	for i = 1, self._count do
@@ -880,9 +918,11 @@ function SIXSEVENESP:SetOptions(options)
 	if options.TextResolver ~= nil and options.TextResolver ~= self.Config.TextResolver then
 		self._labelEpoch = self._labelEpoch + 1
 	end
-	local resetHealth   = options.HealthResolver ~= nil and options.HealthResolver ~= self.Config.HealthResolver
-	local resetSkeleton = options.SkeletonResolver ~= self.Config.SkeletonResolver
-	local resetBBox     = options.BBoxResolver ~= self.Config.BBoxResolver
+	local resetHealth     = options.HealthResolver ~= nil and options.HealthResolver ~= self.Config.HealthResolver
+	local resetSkeleton   = options.SkeletonResolver ~= self.Config.SkeletonResolver
+	local resetBBox       = options.BBoxResolver ~= self.Config.BBoxResolver
+	local resetRoot       = options.RootResolver ~= self.Config.RootResolver
+	local resetLimbBounds = options.LimbBoundsResolver ~= self.Config.LimbBoundsResolver
 	mergeDeep(self.Config, options)
 	if resetHealth then
 		self:_resetHealthCache()
@@ -890,8 +930,14 @@ function SIXSEVENESP:SetOptions(options)
 	if resetSkeleton then
 		self:_resetSkeletonCache()
 	end
+	if resetRoot then
+		self:_resetRootCache()
+	end
 	if resetBBox then
 		self:_resetBBoxCache()
+	end
+	if resetLimbBounds or resetRoot then
+		self:_resetBoundsCache()
 	end
 	self.Enabled         = self.Config.Enabled ~= false
 	self._forceNextFrame = true
@@ -907,8 +953,10 @@ function SIXSEVENESP:Set(key, value)
 	elseif key == "HealthResolver" and value ~= self.Config.HealthResolver then
 		self:_resetHealthCache()
 	end
-	local skeletonChanged = key == "SkeletonResolver" and value ~= self.Config.SkeletonResolver
-	local bboxChanged     = key == "BBoxResolver" and value ~= self.Config.BBoxResolver
+	local skeletonChanged   = key == "SkeletonResolver" and value ~= self.Config.SkeletonResolver
+	local bboxChanged       = key == "BBoxResolver" and value ~= self.Config.BBoxResolver
+	local rootChanged       = key == "RootResolver" and value ~= self.Config.RootResolver
+	local limbBoundsChanged = key == "LimbBoundsResolver" and value ~= self.Config.LimbBoundsResolver
 	if type(value) == "table" and type(self.Config[key]) == "table" then
 		mergeDeep(self.Config[key], value)
 	else
@@ -917,8 +965,14 @@ function SIXSEVENESP:Set(key, value)
 	if skeletonChanged then
 		self:_resetSkeletonCache()
 	end
+	if rootChanged then
+		self:_resetRootCache()
+	end
 	if bboxChanged then
 		self:_resetBBoxCache()
+	end
+	if limbBoundsChanged or rootChanged then
+		self:_resetBoundsCache()
 	end
 	self._forceNextFrame = true
 	if key == "Enabled" then
@@ -1054,7 +1108,14 @@ function SIXSEVENESP:GetMeta(model)
 	self._hintRoot[model] = nil
 	self._hintHum[model]  = nil
 
-	local root = (hintRoot and hintRoot.Parent ~= nil) and hintRoot or resolveCharacterRoot(model, true)
+	local customRoot = nil
+	if type(self.Config.RootResolver) == "function" then
+		local okR, r = pcall(self.Config.RootResolver, model)
+		if okR and typeof(r) == "Instance" and r:IsA("BasePart") and r.Parent ~= nil then
+			customRoot = r
+		end
+	end
+	local root = customRoot or ((hintRoot and hintRoot.Parent ~= nil) and hintRoot or resolveCharacterRoot(model, true))
 	if not root then
 		return nil
 	end
@@ -1223,16 +1284,20 @@ local function compute3DBoxScalarCorners(rootPos, rootRight, rootUp, rootLook, s
 	return scratchCornerX, scratchCornerY, scratchValid
 end
 
-local function updateUnionOBB(meta, model, rootPos, rootRight, rootUp, rootLook, playerCache)
+local function updateUnionOBB(meta, model, rootPos, rootRight, rootUp, rootLook, playerCache, limbBoundsResolver)
+	local limb, limbSize
 	local entry = playerCache and playerCache[model]
-	local limb  = entry and entry.Limb
-	if not (limb and limb.Parent ~= nil) then
-		meta.hasResizedLimb = false
-		return
+	if entry then
+		limb     = entry.Limb
+		limbSize = entry._appliedSize or entry.TargetSize or (limb and limb.Size)
+	elseif type(limbBoundsResolver) == "function" then
+		local okL, rLimb, rSize = pcall(limbBoundsResolver, model)
+		if okL then
+			limb     = rLimb
+			limbSize = rSize
+		end
 	end
-
-	local limbSize = entry._appliedSize or entry.TargetSize or limb.Size
-	if not limbSize then
+	if not (limb and limb.Parent ~= nil and typeof(limbSize) == "Vector3") then
 		meta.hasResizedLimb = false
 		return
 	end
@@ -1978,7 +2043,14 @@ function SIXSEVENESP:RenderStep(dt)
 				local root         = meta.root
 				if not root or (refreshWorld and root.Parent == nil) then
 					local allowDeep = (frame - meta.noFallbackRootAt) >= 60
-					root = resolveCharacterRoot(model, allowDeep)
+					local customRoot = nil
+					if type(cfg.RootResolver) == "function" then
+						local okR, r = pcall(cfg.RootResolver, model)
+						if okR and typeof(r) == "Instance" and r:IsA("BasePart") and r.Parent ~= nil then
+							customRoot = r
+						end
+					end
+					root = customRoot or resolveCharacterRoot(model, allowDeep)
 					if not root and allowDeep then
 						meta.noFallbackRootAt = frame
 					end
@@ -1998,7 +2070,7 @@ function SIXSEVENESP:RenderStep(dt)
 						meta.rootUp    = rootCF.UpVector
 						meta.rootLook  = rootCF.LookVector
 						meta.rootWorldFrame = frame
-						updateUnionOBB(meta, model, meta.rootPos, meta.rootRight, meta.rootUp, meta.rootLook, playerCache)
+						updateUnionOBB(meta, model, meta.rootPos, meta.rootRight, meta.rootUp, meta.rootLook, playerCache, cfg.LimbBoundsResolver)
 					end
 
 					local rootPos = meta.rootPos
