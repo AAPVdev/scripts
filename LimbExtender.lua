@@ -180,10 +180,12 @@ local ESP_DIRECT_KEY_MAP = {
 	ESP_OFFSCREEN_MAX_DISTANCE = "OffscreenMaxDistance",
 	ESP_FILTER_LOCAL           = "FilterLocalCharacter",
 	ESP_TRACER_ORIGIN   = "TracerOrigin",
-	ESP_CAN_DRAW          = "CanDraw",
-	ESP_HEALTH_RESOLVER   = "HealthResolver",
-	ESP_SKELETON_RESOLVER = "SkeletonResolver",
-	ESP_BBOX_RESOLVER     = "BBoxResolver",
+	ESP_CAN_DRAW             = "CanDraw",
+	ESP_HEALTH_RESOLVER      = "HealthResolver",
+	ESP_SKELETON_RESOLVER    = "SkeletonResolver",
+	ESP_BBOX_RESOLVER        = "BBoxResolver",
+	ESP_ROOT_RESOLVER        = "RootResolver",
+	ESP_LIMB_BOUNDS_RESOLVER = "LimbBoundsResolver",
 }
 
 local SWEPT_BLOCKED_PROPS  = {}
@@ -369,6 +371,8 @@ local SCHEMA = {
 	ESP_HEALTH_RESOLVER        = { default = nil,                             kind = "esp" },
 	ESP_SKELETON_RESOLVER      = { default = nil,                             kind = "esp" },
 	ESP_BBOX_RESOLVER          = { default = nil,                             kind = "esp" },
+	ESP_ROOT_RESOLVER          = { default = nil,                             kind = "esp" },
+	ESP_LIMB_BOUNDS_RESOLVER   = { default = nil,                             kind = "esp" },
 	ESP_TRACER_ORIGIN          = { default = nil,                             kind = "esp" },
 
 	CHAMS                      = { default = false,                           kind = "chams" },
@@ -2425,6 +2429,8 @@ function LimbExtender:_buildESPConfig()
 	cfg.HealthResolver       = s.ESP_HEALTH_RESOLVER
 	cfg.SkeletonResolver     = s.ESP_SKELETON_RESOLVER
 	cfg.BBoxResolver         = s.ESP_BBOX_RESOLVER
+	cfg.RootResolver         = s.ESP_ROOT_RESOLVER
+	cfg.LimbBoundsResolver   = s.ESP_LIMB_BOUNDS_RESOLVER
 	cfg.TracerOrigin         = s.ESP_TRACER_ORIGIN
 
 	local lod = cfg.LOD
@@ -2819,6 +2825,16 @@ function LimbExtender:SetDynamicScale(enabled, rangeMult)
 	endElevated(prevId)
 end
 
+function LimbExtender:_syncCustomHitboxState()
+	if not self._customHitboxMode then return end
+	if type(self._customHitboxSync) == "function" then
+		pcall(self._customHitboxSync, self)
+	end
+	if self._ESP and type(self._ESP._resetBoundsCache) == "function" then
+		self._ESP:_resetBoundsCache()
+	end
+end
+
 function LimbExtender:Set(key, value)
 	if self._destroyed then return end
 	local meta = SCHEMA[key]
@@ -2838,11 +2854,9 @@ function LimbExtender:Set(key, value)
 		if nextVec == self._limbSizeVec then return end
 		self._limbSizeVec = nextVec
 		if self._customHitboxMode then
-			if type(self._customHitboxSync) == "function" then
-				local prevId = beginElevated()
-				pcall(self._customHitboxSync, self)
-				endElevated(prevId)
-			end
+			local prevId = beginElevated()
+			self:_syncCustomHitboxState()
+			endElevated(prevId)
 			return
 		end
 		self._dirtyCosmetic = true
@@ -2881,13 +2895,11 @@ function LimbExtender:Set(key, value)
 			if self._running and self._cacheCount > 0 then
 				self:_restoreAllCachedLimbs()
 			end
-			if self._customHitboxMode and type(self._customHitboxSync) == "function" then
-				pcall(self._customHitboxSync, self)
-			end
+			self:_syncCustomHitboxState()
 		end
 		self._manager:Set(meta.manager, s[key])
-		if key == "PLAYER_ENABLED" and self._customHitboxMode and type(self._customHitboxSync) == "function" then
-			pcall(self._customHitboxSync, self)
+		if key == "PLAYER_ENABLED" then
+			self:_syncCustomHitboxState()
 		end
 		if (key == "PLAYER_ENABLED" or key == "NPC_ENABLED") and not s[key] then
 			local wantPlayer = (key == "PLAYER_ENABLED")
