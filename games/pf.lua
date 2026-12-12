@@ -33,9 +33,34 @@ local cmdId          = nil
 local actorReady     = false
 local activeGen      = 0
 
-local PF_BBOX_SIZE = Vector3.new(4, 5.5, 2)
-local BRICK_GHOSTS   = BrickColor.new("Bright orange")
-local BRICK_PHANTOMS = BrickColor.new("Bright blue")
+local PF_BBOX_SIZE       = Vector3.new(4, 5.5, 2)
+local PF_MAX_HITBOX_AXIS = 12
+local BRICK_GHOSTS       = BrickColor.new("Bright orange")
+local BRICK_PHANTOMS     = BrickColor.new("Bright blue")
+
+local MAIN_LIMB_ALIASES = {
+	head           = "Head",
+	torso          = "Torso",
+	humanoidrootpart = "Torso",
+	uppertorso     = "Torso",
+	lowertorso     = "Torso",
+	["left arm"]   = "Left Arm",
+	leftupperarm   = "Left Arm",
+	leftlowerarm   = "Left Arm",
+	lefthand       = "Left Arm",
+	["right arm"]  = "Right Arm",
+	rightupperarm  = "Right Arm",
+	rightlowerarm  = "Right Arm",
+	righthand      = "Right Arm",
+	["left leg"]   = "Left Leg",
+	leftupperleg   = "Left Leg",
+	leftlowerleg   = "Left Leg",
+	leftfoot       = "Left Leg",
+	["right leg"]  = "Right Leg",
+	rightupperleg  = "Right Leg",
+	rightlowerleg  = "Right Leg",
+	rightfoot      = "Right Leg",
+}
 
 local ACTOR_SOURCE = [[
 	local recvId, cmdId, gen = ...
@@ -147,18 +172,29 @@ local ACTOR_SOURCE = [[
 		end
 	end
 
+	local PF_MAX_AXIS = 12
+
+	local function clampHitboxVec(vec)
+		return Vector3.new(
+			math.clamp(vec.X, 1, PF_MAX_AXIS),
+			math.clamp(vec.Y, 1, PF_MAX_AXIS),
+			math.clamp(vec.Z, 1, PF_MAX_AXIS)
+		)
+	end
+
 	local function applyHitbox(active, limbName, sizeVec)
 		restoreAllHitboxes()
 		if not active or typeof(sizeVec) ~= "Vector3" then return end
 		local targetKey = mapLimbName(limbName)
 		if not targetKey then return end
+		local clampedVec = clampHitboxVec(sizeVec)
 		for i = 1, #hbConfigs do
 			local cfg   = hbConfigs[i]
 			local entry = cfg[targetKey]
 			if type(entry) == "table" then
 				ensureWritable(cfg)
 				ensureWritable(entry)
-				entry.size = sizeVec
+				entry.size = clampedVec
 			end
 		end
 	end
@@ -319,10 +355,20 @@ end
 
 local function resolveSizeVector(val)
 	if typeof(val) == "Vector3" then
-		return val
+		return Vector3.new(
+			math.clamp(val.X, 1, PF_MAX_HITBOX_AXIS),
+			math.clamp(val.Y, 1, PF_MAX_HITBOX_AXIS),
+			math.clamp(val.Z, 1, PF_MAX_HITBOX_AXIS)
+		)
 	end
-	local n = tonumber(val) or 15
+	local n = math.clamp(tonumber(val) or 15, 1, PF_MAX_HITBOX_AXIS)
 	return Vector3.new(n, n, n)
+end
+
+local function mapLimbNameMain(name)
+	if type(name) ~= "string" then return "Head" end
+	local leaf = name:match("([^%.]+)$") or name
+	return MAIN_LIMB_ALIASES[string.lower(leaf)] or "Head"
 end
 
 local function createSampleRig()
@@ -531,6 +577,30 @@ local function pfESPBBoxResolver(model)
 	return nil
 end
 
+local function pfESPRootResolver(model)
+	local p = model and partsByModel[model]
+	if not p then return nil end
+	local torso = p.Torso
+	if torso and torso.Parent ~= nil then
+		return torso
+	end
+	return nil
+end
+
+local function pfESPLimbBoundsResolver(model)
+	if not (isExtenderRunning() and extender:Get("PLAYER_ENABLED") ~= false) then
+		return nil, nil
+	end
+	local p = model and partsByModel[model]
+	if not p then return nil, nil end
+	local key  = mapLimbNameMain(extender:Get("TARGET_LIMB"))
+	local part = p[key]
+	if not part or part.Parent == nil then
+		return nil, nil
+	end
+	return part, resolveSizeVector(extender:Get("LIMB_SIZE"))
+end
+
 local function pfTeamResolver(player)
 	if typeof(player) ~= "Instance" or player.ClassName ~= "Player" then return nil end
 	local bc = player.TeamColor
@@ -617,6 +687,12 @@ local function cleanup()
 		if savedSettings.wroteESPBBoxResolver then
 			extender:Set("ESP_BBOX_RESOLVER", savedSettings.ESP_BBOX_RESOLVER)
 		end
+		if savedSettings.wroteESPRootResolver then
+			extender:Set("ESP_ROOT_RESOLVER", savedSettings.ESP_ROOT_RESOLVER)
+		end
+		if savedSettings.wroteESPLimbBoundsResolver then
+			extender:Set("ESP_LIMB_BOUNDS_RESOLVER", savedSettings.ESP_LIMB_BOUNDS_RESOLVER)
+		end
 		savedSettings = nil
 	end
 
@@ -630,21 +706,27 @@ local function setup()
 	if extender._destroyed then return end
 
 	if not savedSettings then
-		local prevHealth   = extender:Get("ESP_HEALTH_RESOLVER")
-		local prevSkeleton = extender:Get("ESP_SKELETON_RESOLVER")
-		local prevBBox     = extender:Get("ESP_BBOX_RESOLVER")
-		local prevTeam     = extender:Get("CUSTOM_TEAM_RESOLVER")
+		local prevHealth     = extender:Get("ESP_HEALTH_RESOLVER")
+		local prevSkeleton   = extender:Get("ESP_SKELETON_RESOLVER")
+		local prevBBox       = extender:Get("ESP_BBOX_RESOLVER")
+		local prevRoot       = extender:Get("ESP_ROOT_RESOLVER")
+		local prevLimbBounds = extender:Get("ESP_LIMB_BOUNDS_RESOLVER")
+		local prevTeam       = extender:Get("CUSTOM_TEAM_RESOLVER")
 		savedSettings = {
-			CUSTOM_HEALTH_CHECK      = extender:Get("CUSTOM_HEALTH_CHECK"),
-			CUSTOM_DEATH_EVENTS      = extender:Get("CUSTOM_DEATH_EVENTS"),
-			CUSTOM_TEAM_RESOLVER     = prevTeam,
-			wroteTeamResolver        = prevTeam == nil,
-			ESP_HEALTH_RESOLVER      = prevHealth,
-			wroteESPHealthResolver   = prevHealth == nil,
-			ESP_SKELETON_RESOLVER    = prevSkeleton,
-			wroteESPSkeletonResolver = prevSkeleton == nil,
-			ESP_BBOX_RESOLVER        = prevBBox,
-			wroteESPBBoxResolver     = prevBBox == nil,
+			CUSTOM_HEALTH_CHECK        = extender:Get("CUSTOM_HEALTH_CHECK"),
+			CUSTOM_DEATH_EVENTS        = extender:Get("CUSTOM_DEATH_EVENTS"),
+			CUSTOM_TEAM_RESOLVER       = prevTeam,
+			wroteTeamResolver          = prevTeam == nil,
+			ESP_HEALTH_RESOLVER        = prevHealth,
+			wroteESPHealthResolver     = prevHealth == nil,
+			ESP_SKELETON_RESOLVER      = prevSkeleton,
+			wroteESPSkeletonResolver   = prevSkeleton == nil,
+			ESP_BBOX_RESOLVER          = prevBBox,
+			wroteESPBBoxResolver       = prevBBox == nil,
+			ESP_ROOT_RESOLVER          = prevRoot,
+			wroteESPRootResolver       = prevRoot == nil,
+			ESP_LIMB_BOUNDS_RESOLVER   = prevLimbBounds,
+			wroteESPLimbBoundsResolver = prevLimbBounds == nil,
 		}
 	end
 
@@ -665,6 +747,12 @@ local function setup()
 	end
 	if savedSettings.wroteESPBBoxResolver then
 		extender:Set("ESP_BBOX_RESOLVER", pfESPBBoxResolver)
+	end
+	if savedSettings.wroteESPRootResolver then
+		extender:Set("ESP_ROOT_RESOLVER", pfESPRootResolver)
+	end
+	if savedSettings.wroteESPLimbBoundsResolver then
+		extender:Set("ESP_LIMB_BOUNDS_RESOLVER", pfESPLimbBoundsResolver)
 	end
 
 	-- Tear down any prior bridge before starting fresh
